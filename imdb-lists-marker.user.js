@@ -5,7 +5,7 @@
 // @homepageURL   https://openuserjs.org/scripts/AltoRetrato/IMDb_My_Movies_enhancer
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.66
+// @version       1.76
 // @match         https://*.imdb.com/*
 // @match         http://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
@@ -24,7 +24,8 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.66';
+  var VERSION = '1.76';
+  var HELP_URL = 'https://greasyfork.org/en/scripts/607596-imdb-lists-marker';
   var DAY_MS = 24 * 60 * 60 * 1000;
   var GQL = 'https://caching.graphql.imdb.com/';
   var PAGE_SIZE = 250;
@@ -149,11 +150,12 @@
     }
   }
 
-  function saveStored(userId, userName, myLists, orderIdx) {
+  function saveStored(userId, userName, myLists, orderIdx, status) {
     localStorage.setItem(storageKey(userId), JSON.stringify({
       version: VERSION,
       userName: userName,
       listOrder: orderIdx,
+      status: status,
       myLists: myLists
     }));
     localStorage.setItem('myMovies-active-user', userId);
@@ -172,6 +174,34 @@
     return '';
   }
 
+  var refreshController = null;
+
+  async function request(url, options, read) {
+    var signal = refreshController && refreshController.signal;
+    for (var attempt = 0; ; attempt++) {
+      if (signal && signal.aborted) throw signal.reason;
+      var controller = new AbortController();
+      var cancel = function () { controller.abort(signal.reason); };
+      if (signal) signal.addEventListener('abort', cancel, { once: true });
+      var timer = setTimeout(function () { controller.abort(); }, 25000);
+      try {
+        var response = await fetch(url, Object.assign({}, options, { signal: controller.signal }));
+        if (!response.ok) {
+          var error = new Error('HTTP ' + response.status);
+          error.permanent = response.status !== 429 && response.status < 500;
+          throw error;
+        }
+        return await read(response);
+      } catch (error) {
+        if (attempt >= 2 || error.permanent || (signal && signal.aborted)) throw error;
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', cancel);
+      }
+      await new Promise(function (resolve) { setTimeout(resolve, 1000 * Math.pow(2, attempt)); });
+    }
+  }
+
   function gql(query, variables) {
     var headers = {
       'content-type': 'application/json',
@@ -179,25 +209,17 @@
     };
     var sid = sessionId();
     if (sid) headers['x-amzn-sessionid'] = sid;
-    return fetch(GQL, {
-      method: 'POST',
-      credentials: 'include',
-      headers: headers,
+    return request(GQL, {
+      method: 'POST', credentials: 'include', headers: headers,
       body: JSON.stringify({ query: query, variables: variables || {} })
-    }).then(function (res) {
-      return res.text().then(function (text) {
-        var json;
-        try {
-          json = JSON.parse(text);
-        } catch (err) {
-          throw new Error('Unexpected response (HTTP ' + res.status + ')');
-        }
-        if (!res.ok && !json.data) {
-          var message = json.errors && json.errors[0] && json.errors[0].message;
-          throw new Error(message || ('HTTP ' + res.status));
-        }
-        return json;
-      });
+    }, async function (res) {
+      var json = await res.json();
+      if (json.errors && json.errors.length) {
+        var error = new Error(firstError(json));
+        error.permanent = true;
+        throw error;
+      }
+      return json;
     });
   }
 
@@ -205,23 +227,20 @@
     return json && json.errors && json.errors[0] && json.errors[0].message || '';
   }
 
-  function walkPages(loadPage) {
+  async function walkPages(loadPage) {
     var after = null;
-    var pages = 0;
-
-    function step(acc) {
-      if (pages >= MAX_PAGES) return Promise.resolve(acc);
-      pages += 1;
-      return loadPage(after).then(function (pack) {
-        if (!pack || !pack.edges) return acc;
-        acc.push(pack);
-        if (!pack.pageInfo || !pack.pageInfo.hasNextPage || !pack.pageInfo.endCursor) return acc;
-        after = pack.pageInfo.endCursor;
-        return step(acc);
-      });
+    var seen = new Set();
+    var result = [];
+    for (var page = 0; page < MAX_PAGES; page++) {
+      var pack = await loadPage(after);
+      if (!pack || !Array.isArray(pack.edges) || !pack.pageInfo) break;
+      result.push(pack);
+      if (pack.pageInfo.hasNextPage === false) return result;
+      after = pack.pageInfo.endCursor;
+      if (!after || seen.has(after)) break;
+      seen.add(after);
     }
-
-    return step([]);
+    throw new Error('Incomplete pagination');
   }
 
   function titleFromEdge(edge) {
@@ -301,7 +320,7 @@
         if (!list) {
           var message = firstError(json);
           if (message) throw new Error(message);
-          return { edges: [], pageInfo: { hasNextPage: false } };
+          throw new Error('List unavailable');
         }
         if (!list.titleListItemSearch) throw new Error(firstError(json) || 'Could not read this list');
         return list.titleListItemSearch;
@@ -313,7 +332,6 @@
       var paths = classType === 'CHECK_INS' ? checkinPaths(userId) : ['/list/watchlist/'];
       return collectFromPaths(paths).then(function (page) {
         if (page.hasList) return page.ids;
-        if (classType === 'CHECK_INS') return {};
         throw err;
       });
     });
@@ -344,43 +362,39 @@
     return url.pathname + url.search;
   }
 
-  function fetchHtml(path, attempt) {
-    attempt = attempt || 0;
-    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 25000) : null;
-    return fetch(location.origin + path, {
-      credentials: 'same-origin',
-      signal: ctrl ? ctrl.signal : undefined
-    }).then(function (res) {
-      if (timer) clearTimeout(timer);
-      if ((res.status === 429 || res.status >= 500) && attempt < 4) {
-        return new Promise(function (resolve) { setTimeout(resolve, 2000 * Math.pow(2, attempt)); }).then(function () {
-          return fetchHtml(path, attempt + 1);
-        });
+  function fetchHtml(path) {
+    return request(location.origin + path, { credentials: 'same-origin' }, async function (res) {
+      var url = new URL(res.url);
+      if (url.origin !== location.origin || url.pathname.includes('/registration/signin')) {
+        var error = new Error('Sign in required');
+        error.permanent = true;
+        throw error;
       }
-      if (res.url.indexOf('/registration/signin') !== -1) throw new Error('Sign in required');
-      return res.text().then(function (html) {
-        var finalPath = path;
-        try { finalPath = new URL(res.url).pathname; } catch (err) {}
-        return { html: html, finalPath: finalPath };
-      });
-    }, function (err) {
-      if (timer) clearTimeout(timer);
-      if (attempt < 4) {
-        return new Promise(function (resolve) { setTimeout(resolve, 2000 * Math.pow(2, attempt)); }).then(function () {
-          return fetchHtml(path, attempt + 1);
-        });
-      }
-      throw err;
+      return { html: await res.text(), finalPath: url.pathname };
     });
+  }
+
+  function pageProps(html) {
+    var doc = new DOMParser().parseFromString(html, 'text/html');
+    var script = doc.getElementById('__NEXT_DATA__');
+    return script && JSON.parse(script.textContent).props.pageProps;
+  }
+
+  async function verifyOwner(userId) {
+    if (!/^ur\d+$/.test(userId)) throw new Error('Invalid account');
+    var loaded = await fetchHtml('/user/' + userId + '/lists/');
+    var page = pageProps(loaded.html);
+    var profile = page && page.mainColumnData && page.mainColumnData.userProfile;
+    if (!page || page.isListOwner !== true || !profile || profile.userId !== userId) {
+      throw new Error('Open your own IMDb lists page to connect this account.');
+    }
   }
 
   function readListPayload(path) {
     return fetchHtml(path).then(function (loaded) {
-      var match = loaded.html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-      if (!match) throw new Error('Could not read the list page');
-      var data = JSON.parse(match[1]);
-      var main = data.props && data.props.pageProps && data.props.pageProps.mainColumnData;
+      var page = pageProps(loaded.html);
+      if (!page) throw new Error('Could not read the list page');
+      var main = page.mainColumnData || page;
       var list = main && (main.list || main.predefinedList);
       var titleSearch = (list && list.titleListItemSearch) || (main && main.advancedTitleSearch);
       var nameSearch = list && list.nameListItemSearch;
@@ -405,6 +419,7 @@
     var listPath = path;
     var sawTitles = false;
     var sawPeople = false;
+    var cursors = new Set();
     function finish(hasList) {
       if (options.list) {
         if (sawPeople && !sawTitles) options.list.type = PEOPLE;
@@ -413,10 +428,11 @@
       return { ids: ids, hasList: hasList };
     }
     function step() {
-      if (page > MAX_HTML_PAGES) return Promise.resolve(finish(true));
+      if (page > MAX_HTML_PAGES) return Promise.reject(new Error('Incomplete pagination'));
       var requestPath = page === 1 ? listPath : (options.ratings ? pageOnly(listPath, page) : listPagePath(listPath, page));
       return readListPayload(requestPath).then(function (pack) {
-        if (!pack.hasList) return finish(page > 1);
+        if (!pack.hasList && page === 1) return finish(false);
+        if (!pack.hasList) throw new Error('List page missing');
         if (page === 1 && pack.finalPath) listPath = pack.finalPath;
         if (!options.ratings && page === 1 && pack.listId && pack.listId.indexOf('ls') === 0) {
           listPath = '/list/' + pack.listId + '/';
@@ -427,7 +443,12 @@
         storeTitleEdges(ids, pack.titleEdges);
         storeNameEdges(ids, pack.nameEdges);
         if (options.onCount) options.onCount(Object.keys(ids).length, pack.total || 0);
-        if (!pack.hasNext || Object.keys(ids).length === before) return finish(true);
+        var count = Object.keys(ids).length;
+        if (!pack.hasNext && count >= pack.total) return finish(true);
+        if (!pack.hasNext || count === before || (pack.endCursor && cursors.has(pack.endCursor))) {
+          throw new Error('Incomplete list');
+        }
+        if (pack.endCursor) cursors.add(pack.endCursor);
         page += 1;
         return step();
       });
@@ -505,6 +526,7 @@
     return {
       name: name,
       id: node.id,
+      private: node.isPrivate === true || node.isPublic === false || node.visibility === 'PRIVATE',
       type: typeId === 'PEOPLE' || typeId === 'NAMES' ? PEOPLE : TITLES
     };
   }
@@ -527,35 +549,76 @@
     });
   }
 
-  function listsFromHtml(html) {
+  function listsFromDocument(doc) {
     var found = [];
     var seen = {};
     var hasNext = false;
-    var match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-    if (match) {
+    var recognized = false;
+    var script = doc.getElementById('__NEXT_DATA__');
+    if (script) {
       try {
-        var data = JSON.parse(match[1]);
-        var main = data.props && data.props.pageProps && data.props.pageProps.mainColumnData;
-        var search = main && main.userListSearch;
+        var page = JSON.parse(script.textContent).props.pageProps;
+        var main = page.mainColumnData || {};
+        var search = main.userListSearch || page.userListSearch;
         absorbListSearch(found, seen, search);
+        var sections = [page];
+        while (sections.length) {
+          var node = sections.pop();
+          if (!node || typeof node !== 'object') continue;
+          if (/^ls\d+$/.test(node.id || '') && node.name && (node.listType || node.listClass)) {
+            absorbListSearch(found, seen, { edges: [{ node: node }] });
+            continue;
+          }
+          Object.values(node).forEach(function (child) {
+            if (child && typeof child === 'object') sections.push(child);
+          });
+        }
+        recognized = !!(search && Array.isArray(search.edges) && search.pageInfo);
         hasNext = !!(search && search.pageInfo && search.pageInfo.hasNextPage);
-      } catch (err) {}
+      } catch (error) {}
     }
-    var tags = html.match(/<a\b[^>]*>/gi) || [];
-    tags.forEach(function (tag) {
-      var href = /href="([^"]+)"/.exec(tag);
-      if (!href || href[1].indexOf('/list/ls') === -1) return;
-      var idMatch = /\/list\/(ls\d+)/.exec(href[1]);
-      if (!idMatch || seen[idMatch[1]]) return;
-      var label = /aria-label="([^"]*)"/.exec(tag);
-      seen[idMatch[1]] = true;
-      found.push({
-        name: cleanListName(label && label[1]) || idMatch[1],
-        id: idMatch[1],
-        type: TITLES
+    var mainContent = doc.querySelector('main') || doc;
+    mainContent.querySelectorAll('a[href]').forEach(function (link) {
+      var url;
+      try { url = new URL(link.getAttribute('href'), location.origin); } catch (error) { return; }
+      if (url.origin !== location.origin) return;
+      var match = /^\/list\/(ls\d+)\/?$/.exec(url.pathname);
+      if (!match || seen[match[1]]) return;
+      var title = link.querySelector('[data-testid="list-name"]');
+      var text = (title || link).textContent.trim();
+      var label = link.getAttribute('aria-label');
+      var name = text || cleanListName(label) || match[1];
+      seen[match[1]] = true;
+      var card = link.closest('li, article, [data-testid="list-card"]');
+      var isPrivate = card && Array.from(card.querySelectorAll('span')).some(function (label) {
+        return label.textContent.trim() === 'Private';
       });
+      found.push({ id: match[1], name: name, type: TITLES, private: !!isPrivate });
     });
-    return { lists: found, hasNext: hasNext };
+    return { lists: found, hasNext: hasNext, recognized: recognized };
+  }
+
+  function builtInLists() {
+    return [
+      { id: WATCHLIST, name: 'Your Watchlist', type: TITLES },
+      { id: RATINGS, name: 'Your ratings', type: TITLES },
+      { id: CHECKINS, name: 'Your check-ins', type: TITLES }
+    ];
+  }
+
+  function settingsLists(visible, stored) {
+    var rows = new Map();
+    builtInLists().concat(visible).forEach(function (list) {
+      rows.set(list.id, Object.assign({}, list, { color: listColor(list.name, list.type) }));
+    });
+    (stored && stored.myLists || []).forEach(function (saved) {
+      var listed = rows.get(saved.id);
+      rows.set(saved.id, Object.assign({}, saved, {
+        name: listed && listed.name !== saved.id ? listed.name : saved.name,
+        private: listed ? listed.private : saved.private
+      }));
+    });
+    return Array.from(rows.values());
   }
 
   function collectListsFromSite(userId) {
@@ -564,18 +627,20 @@
     var page = 1;
     var path = '/user/' + userId + '/lists/';
     function step() {
-      if (page > 20) return Promise.resolve(found);
+      if (page > 20) return Promise.resolve({ lists: found, complete: false });
       var request = page === 1 ? path : pageOnly(path, page);
       return fetchHtml(request).then(function (loaded) {
         if (page === 1 && loaded.finalPath) path = loaded.finalPath;
-        var parsed = listsFromHtml(loaded.html);
+        var parsed = listsFromDocument(new DOMParser().parseFromString(loaded.html, 'text/html'));
         var before = found.length;
         parsed.lists.forEach(function (list) {
           if (seen[list.id]) return;
           seen[list.id] = true;
           found.push(list);
         });
-        if (!parsed.hasNext || found.length === before) return found;
+        if (!parsed.hasNext || found.length === before) {
+          return { lists: found, complete: parsed.recognized && !parsed.hasNext };
+        }
         page += 1;
         return step();
       });
@@ -609,22 +674,24 @@
     });
   }
 
-  function fetchCustomLists(userId) {
-    return Promise.all([
-      collectListsFromSite(userId).catch(function () { return []; }),
-      fetchCustomListsGraphql(userId).catch(function () { return []; })
-    ]).then(function (parts) {
-      var seen = {};
-      var found = [];
-      parts.forEach(function (lists) {
-        lists.forEach(function (list) {
-          if (!list || !list.id || seen[list.id]) return;
-          seen[list.id] = true;
-          found.push(list);
-        });
-      });
-      return found;
+  async function fetchCustomLists(userId) {
+    var live = null;
+    if (LISTS_PATH.test(location.pathname)) {
+      try { live = readListsPage(); } catch (error) {}
+    }
+    var visible = live && live.isOwner && live.userId === userId ? listsFromDocument(document).lists : [];
+    var parts = await Promise.all([
+      collectListsFromSite(userId).catch(function () { return { lists: [], complete: false }; }),
+      fetchCustomListsGraphql(userId).then(function (lists) {
+        return { lists: lists, complete: true };
+      }).catch(function () { return { lists: [], complete: false }; })
+    ]);
+    var merged = new Map();
+    visible.concat(parts[0].lists, parts[1].lists).forEach(function (list) {
+      var prior = merged.get(list.id);
+      if (!prior || list.name !== list.id) merged.set(list.id, list);
     });
+    return { lists: Array.from(merged.values()), complete: parts.some(function (part) { return part.complete; }) };
   }
 
   function listColor(name, type) {
@@ -648,20 +715,60 @@
     return order;
   }
 
-  function statusBox() {
-    var box = document.createElement('div');
-    box.id = 'imdb-mme-status';
-    box.style.cssText = [
-      'margin: 10px 0',
-      'padding: 8px 10px',
-      'max-width: 720px',
-      'background: #fff',
-      'color: #111',
-      'border: 1px solid #ccc',
-      'font: 13px/1.4 Verdana, sans-serif',
-      'white-space: pre-wrap'
-    ].join(';');
-    return box;
+  function installPanelStyle() {
+    var style = document.createElement('style');
+    style.textContent = [
+      '#imdb-mme-bar{--mme-gold:#edc34f;--mme-line:#3d3f43;--mme-muted:#bbbfc5;color:#f5f5f6;color-scheme:dark;',
+      'box-sizing:border-box;background:#191a1c;border:1px solid #51545a;border-radius:8px;',
+      'padding:0;margin:14px 0 18px;font:14px/1.4 system-ui,sans-serif}',
+      '#imdb-mme-bar>.mme-disclosure{display:list-item;list-style-position:inside;',
+      'padding:9px 14px;border:0;border-radius:8px;background:transparent;font-weight:700}',
+      '#imdb-mme-bar[open]>.mme-disclosure{border-bottom:1px solid var(--mme-line);border-radius:8px 8px 0 0}',
+      '#imdb-mme-bar>.mme-disclosure::marker{color:var(--mme-gold)}',
+      '#imdb-mme-bar>.mme-body{padding:14px}',
+      '#imdb-mme-bar [hidden]{display:none!important}',
+      '#imdb-mme-bar *,#imdb-mme-bar *::before,#imdb-mme-bar *::after{box-sizing:border-box}',
+      '#imdb-mme-bar .mme-header,#imdb-mme-bar .mme-controls,#imdb-mme-bar .mme-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      '#imdb-mme-bar .mme-header,#imdb-mme-bar .mme-controls{justify-content:space-between}',
+      '#imdb-mme-bar .mme-header{padding:2px 0 12px;border-bottom:1px solid var(--mme-line)}',
+      '#imdb-mme-bar .mme-title{font-size:21px;font-weight:750;margin:0;line-height:1.2}',
+      '#imdb-mme-bar .mme-controls{padding:10px 0;color:var(--mme-muted)}',
+      '#imdb-mme-bar .mme-controls p{margin:0}#imdb-mme-bar .mme-controls select{margin-inline-start:8px}',
+      '#imdb-mme-bar button,#imdb-mme-bar summary,#imdb-mme-bar select,#imdb-mme-bar input[type=number]{',
+      'font:inherit;color:#f5f5f6;background:#202124;border:1px solid #62656a;border-radius:6px;',
+      'padding:5px 10px;min-height:31px}',
+      '#imdb-mme-bar button,#imdb-mme-bar summary,#imdb-mme-bar select{cursor:pointer}',
+      '#imdb-mme-bar button:hover:not(:disabled),#imdb-mme-bar summary:hover{background:#353639}',
+      '#imdb-mme-bar button:disabled{opacity:.55;cursor:default}',
+      '#imdb-mme-bar button.mme-primary{background:var(--mme-gold);color:#181406;border-color:var(--mme-gold);font-weight:700}',
+      '#imdb-mme-bar button.mme-primary:hover:not(:disabled){background:#f8d77c}',
+      '#imdb-mme-bar :focus-visible{outline:2px solid var(--mme-gold);outline-offset:2px}',
+      '#imdb-mme-bar .mme-more{position:relative}',
+      '#imdb-mme-bar .mme-menu{position:absolute;z-index:5;inset-inline-end:0;top:calc(100% + 5px);',
+      'min-width:190px;background:#222326;padding:5px;border:1px solid #62656a;border-radius:7px}',
+      '#imdb-mme-bar .mme-menu button{display:block;width:100%;text-align:start;border-color:transparent}',
+      '#imdb-mme-bar .mme-table{overflow-x:auto;border:1px solid var(--mme-line);border-radius:6px}',
+      '#imdb-mme-bar .mme-row{display:grid;grid-template-columns:minmax(160px,1fr) 70px 76px 94px 94px 114px;',
+      'align-items:stretch;min-width:610px}',
+      '#imdb-mme-bar .mme-row+.mme-row{border-top:1px solid var(--mme-line)}',
+      '#imdb-mme-bar .mme-cell{display:flex;align-items:center;justify-content:center;min-width:0;padding:8px 5px}',
+      '#imdb-mme-bar .mme-cell+.mme-cell{border-inline-start:1px solid var(--mme-line)}',
+      '#imdb-mme-bar .mme-list{align-items:flex-start;justify-content:center;flex-direction:column;padding-inline:12px;overflow-wrap:anywhere}',
+      '#imdb-mme-bar .mme-labels{background:#292a2d;font-weight:700}',
+      '#imdb-mme-bar .mme-name{font-weight:700}#imdb-mme-bar .mme-meta{font-size:12px;color:var(--mme-muted)}',
+      '#imdb-mme-bar .mme-private{margin-inline-start:6px;border-radius:12px;padding:2px 6px;',
+      'background:#383a3e;font-size:11px;font-weight:500;white-space:nowrap}',
+      '#imdb-mme-bar input[type=color]{width:34px;height:31px;padding:2px;background:#242528;border:1px solid #62656a;border-radius:5px;cursor:pointer}',
+      '#imdb-mme-bar input[type=number]{width:52px;text-align:center;padding:4px}',
+      '#imdb-mme-bar input.mme-switch{appearance:none;width:36px;height:20px;cursor:pointer;border:0;',
+      'border-radius:20px;background:#56585d;position:relative;margin:0;flex:none}',
+      '#imdb-mme-bar input.mme-switch::before{position:absolute;content:"";width:14px;height:14px;',
+      'border-radius:50%;background:#fafafa;top:3px;left:3px}',
+      '#imdb-mme-bar input.mme-switch:checked{background:#c99e29}',
+      '#imdb-mme-bar input.mme-switch:checked::before{left:19px}',
+      '#imdb-mme-status{margin:9px 0 0;color:#ebd192;white-space:pre-wrap}'
+    ].join('');
+    document.head.appendChild(style);
   }
 
   function makeButton(label, title, onClick) {
@@ -669,132 +776,413 @@
     button.type = 'button';
     button.textContent = label;
     button.title = title;
-    button.style.cssText = 'margin: 0 8px 8px 0; padding: 6px 10px; font-size: 12px; cursor: pointer;';
     button.addEventListener('click', onClick);
     return button;
+  }
+
+  function preferences(userId) {
+    try { return JSON.parse(localStorage.getItem(storageKey(userId) + '-settings')) || {}; }
+    catch (error) { return {}; }
   }
 
   function installListsPage(page) {
     var heading = document.querySelector('h1');
     if (!heading || document.getElementById('imdb-mme-bar')) return;
-
-    var bar = document.createElement('div');
+    var userId = page.userId;
+    currentUser = userId;
+    var bar = document.createElement('details');
     bar.id = 'imdb-mme-bar';
-    bar.style.marginTop = '10px';
-    var status = statusBox();
-    status.style.display = 'none';
+    installPanelStyle();
+    var disclosure = document.createElement('summary');
+    disclosure.className = 'mme-disclosure';
+    disclosure.textContent = 'IMDb Lists Marker settings';
+    var body = document.createElement('div');
+    body.className = 'mme-body';
+    var header = document.createElement('div');
+    header.className = 'mme-header';
+    var title = document.createElement('h2');
+    title.className = 'mme-title';
+    title.textContent = 'IMDb Lists Marker';
+    var actions = document.createElement('div');
+    actions.className = 'mme-actions';
+    header.append(title, actions);
+    var status = document.createElement('div');
+    status.id = 'imdb-mme-status';
+    status.hidden = true;
+    status.setAttribute('role', 'status');
+    var controls = document.createElement('div');
+    controls.className = 'mme-controls';
+    var table = document.createElement('div');
+    table.className = 'mme-table';
+    var more = document.createElement('details');
+    more.className = 'mme-more';
+    var summary = document.createElement('summary');
+    summary.textContent = 'More';
+    var menu = document.createElement('div');
+    menu.className = 'mme-menu';
+    more.append(summary, menu);
+    more.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') { more.open = false; summary.focus(); }
+    });
     var running = false;
+    var renderedStored;
+    var visibleLists;
 
-    function show(text) {
-      status.style.display = 'block';
-      status.textContent = text;
+    function show(message) {
+      status.textContent = message;
+      status.hidden = !message;
     }
 
-    bar.appendChild(makeButton('Refresh highlight data', 'Download your lists into this browser', function () {
-      if (running) return;
-      running = true;
-      show('Loading your lists...');
-      refreshData(page, show).then(function () {
-        running = false;
-        rehighlight(page.userId);
-      }, function (err) {
-        running = false;
-        show('Could not refresh highlight data.\n' + (err && err.message ? err.message : err));
-      });
-    }));
+    function setBusy(busy) {
+      running = busy;
+      cancel.hidden = !busy;
+      all.disabled = resumeButton.disabled = busy;
+      table.querySelectorAll('button').forEach(function (item) { item.disabled = busy; });
+    }
 
-    bar.appendChild(makeButton('Clear highlight data', 'Remove the saved highlight data', function () {
-      clearStored(page.userId);
-      if (localStorage.getItem('myMovies-active-user') === page.userId) {
-        localStorage.removeItem('myMovies-active-user');
-        localStorage.removeItem('myMovies-active-name');
+    async function run(resume, only) {
+      if (running || refreshController) return;
+      setBusy(true);
+      show('Checking your account…');
+      try { await refreshData(page, show, resume, only); }
+      catch (error) { show(error.name === 'AbortError' ? 'Cancelled. Completed lists were saved.' : error.message); }
+      finally {
+        setBusy(false);
+        rehighlight(userId);
+        render();
       }
-      localStorage.removeItem('myMovies-refreshed-at');
-      localStorage.removeItem('myMovies-refresh-lock');
-      location.reload();
-    }));
-
-    bar.appendChild(makeButton("What's this?", 'What these buttons do', function () {
-      show([
-        'IMDb Lists Marker ' + VERSION,
-        '',
-        'Links to titles and people that are already in your lists are colored.',
-        'A tooltip names the lists, and ratings include your score.',
-        'Refresh downloads the data once. Other IMDb pages then use only this browser.',
-        'The saved data refreshes by itself about once every 24 hours.',
-        'A long ratings list is downloaded page by page. Keep this tab open until the count finishes.'
-      ].join('\n'));
-    }));
-
-    bar.appendChild(status);
-    heading.insertAdjacentElement('afterend', bar);
-  }
-
-  function previousIds(userId) {
-    var prev = loadStored(userId);
-    var map = {};
-    if (!prev || !Array.isArray(prev.myLists)) return map;
-    for (var i = 0; i < prev.myLists.length; i++) {
-      var list = prev.myLists[i];
-      if (list && list.id) map[list.id] = list.ids || {};
     }
-    return map;
-  }
 
-  function refreshData(page, show) {
-    var keepIds = previousIds(page.userId);
-    var myLists = [
-      { name: 'Your Watchlist', id: WATCHLIST, color: listColor('Your Watchlist', TITLES), type: TITLES, ids: keepIds[WATCHLIST] || {} },
-      { name: 'Your ratings', id: RATINGS, color: listColor('Your ratings', TITLES), type: TITLES, ids: keepIds[RATINGS] || {} },
-      { name: 'Your check-ins', id: CHECKINS, color: listColor('Your check-ins', TITLES), type: TITLES, ids: keepIds[CHECKINS] || {} }
-    ];
-    var failed = [];
-
-    return fetchCustomLists(page.userId).then(function (custom) {
-      custom.forEach(function (list) {
-        myLists.push({
-          name: list.name,
-          id: list.id,
-          color: listColor(list.name, list.type),
-          type: list.type,
-          ids: keepIds[list.id] || {}
-        });
+    function button(parent, label, callback) {
+      var item = makeButton(label, label, function () {
+        if (parent === menu) more.open = false;
+        callback();
       });
-      var order = orderIndexes(myLists);
+      parent.appendChild(item);
+      return item;
+    }
 
-      var index = 0;
-      function next() {
-        if (index >= myLists.length) {
-          localStorage.setItem('myMovies-refreshed-at', String(Date.now()));
-          saveStored(page.userId, page.userName, myLists, order);
-          var done = 'Saved highlight data in this browser.';
-          if (failed.length) done += '\nCould not load:\n- ' + failed.join('\n- ');
-          show(done);
-          return;
+    function validSettings(input) {
+      var clean = { palette: 'auto', lists: {} };
+      if (input && ['auto', 'light', 'dark'].includes(input.palette)) clean.palette = input.palette;
+      Object.entries(input && input.lists || {}).forEach(function (pair) {
+        var id = pair[0], item = pair[1];
+        if (!/^(ls\d+|ratings|watchlist|checkins)$/.test(id) || !item) return;
+        clean.lists[id] = {
+          colorName: item.colorName === true,
+          badge: item.badge !== false && !(item.badge == null && item.hidden === true),
+          rank: Number.isFinite(item.rank) ? item.rank : null
+        };
+        if (/^#[0-9a-f]{6}$/i.test(item.color)) clean.lists[id].color = item.color;
+      });
+      return clean;
+    }
+
+    function savePreferences(settings) {
+      var clean = validSettings(settings);
+      localStorage.setItem(storageKey(userId) + '-settings', JSON.stringify(clean));
+      startHighlight(renderedStored, clean);
+    }
+
+    function render() {
+      controls.replaceChildren();
+      table.replaceChildren();
+      var settings = validSettings(preferences(userId));
+      var stored = loadStored(userId);
+      renderedStored = stored;
+      var palette = document.createElement('select');
+      palette.setAttribute('aria-label', 'Color scheme');
+      ['auto', 'light', 'dark'].forEach(function (value) { palette.add(new Option(value, value)); });
+      palette.value = settings.palette;
+      palette.onchange = function () { settings.palette = palette.value; savePreferences(settings); };
+      var paletteLabel = document.createElement('label');
+      paletteLabel.append('Color scheme ', palette);
+      var last = Number(localStorage.getItem(storageKey(userId) + '-refreshed'));
+      var date = document.createElement('p');
+      date.textContent = 'Last full refresh: ' + (last ? new Date(last).toLocaleString() : 'Never');
+      controls.append(date, paletteLabel);
+      var headings = document.createElement('div');
+      headings.className = 'mme-row mme-labels';
+      ['List', 'Color', 'Priority', 'Color name', 'Show badge', ''].forEach(function (label, index) {
+        headings.appendChild(cell(label, index === 0));
+      });
+      table.appendChild(headings);
+
+      function cell(content, isList) {
+        var element = document.createElement('div');
+        element.className = 'mme-cell' + (isList ? ' mme-list' : '');
+        element.append(content);
+        return element;
+      }
+      settingsLists(visibleLists, stored).forEach(function (list, index) {
+        var row = document.createElement('div');
+        row.className = 'mme-row';
+        var item = settings.lists[list.id] || (settings.lists[list.id] = {});
+        var state = stored && stored.status && stored.status[list.id];
+        var detail = list.ids ? Object.keys(list.ids).length.toLocaleString() + ' items' +
+          (state && state.state !== 'complete' ? ' · ' + state.state : '') :
+          'List detected · Items not loaded';
+        var name = document.createElement('span');
+        name.className = 'mme-name';
+        name.textContent = list.name;
+        if (list.private) {
+          var privacy = document.createElement('span');
+          privacy.className = 'mme-private';
+          privacy.textContent = 'Private';
+          name.appendChild(privacy);
         }
-        var list = myLists[index];
-        index += 1;
-        show('Loading ' + index + '/' + myLists.length + '  ' + list.name);
-        return loadOne(list, page.userId, show, function (ids) {
-          list.ids = ids;
-          try { saveStored(page.userId, page.userName, myLists, order); } catch (err) {}
-        }).then(function (ids) {
-          list.ids = ids;
-          saveStored(page.userId, page.userName, myLists, order);
-          var count = Object.keys(ids).length;
-          show('Loaded ' + index + '/' + myLists.length + '  ' + list.name + '  (' + count + ')');
-          return next();
-        }, function (err) {
-          failed.push(list.name + ': ' + (err && err.message ? err.message : err));
-          return next();
+        var meta = document.createElement('span');
+        meta.className = 'mme-meta';
+        meta.textContent = detail + (state && state.at ? ' · ' +
+          new Date(state.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '');
+        if (state && state.at) meta.title = new Date(state.at).toLocaleString();
+        var listCell = cell(name, true);
+        listCell.appendChild(meta);
+        row.appendChild(listCell);
+        if (state && state.error) row.title = state.error;
+        var color = document.createElement('input');
+        color.type = 'color';
+        color.setAttribute('aria-label', list.name + ' color');
+        color.value = item.color || ({ DarkGoldenRod: '#b8860b', Green: '#008000', DarkGreen: '#006400',
+          DarkMagenta: '#8b008b', DarkCyan: '#008b8b' })[list.color] || '#008b8b';
+        color.onchange = function () { item.color = color.value; savePreferences(settings); };
+        var rank = document.createElement('input');
+        rank.type = 'number';
+        rank.min = '1';
+        rank.value = item.rank == null ? index + 1 : item.rank;
+        rank.setAttribute('aria-label', list.name + ' priority (lower first)');
+        rank.onchange = function () { item.rank = rank.value === '' ? null : rank.valueAsNumber; savePreferences(settings); };
+        function toggle(title, key, checked) {
+          var box = document.createElement('input');
+          box.type = 'checkbox';
+          box.className = 'mme-switch';
+          box.setAttribute('role', 'switch');
+          box.checked = checked;
+          box.setAttribute('aria-label', list.name + ' ' + title);
+          box.onchange = function () { item[key] = box.checked; savePreferences(settings); };
+          return box;
+        }
+        row.append(cell(color), cell(rank), cell(toggle('Color name', 'colorName', item.colorName === true)),
+          cell(toggle('Show badge', 'badge', item.badge !== false)));
+        var refreshList = makeButton('Refresh list', 'Refresh only ' + list.name, function () {
+          run(false, list);
         });
+        refreshList.setAttribute('aria-label', 'Refresh only ' + list.name);
+        refreshList.disabled = running;
+        row.appendChild(cell(refreshList));
+        table.appendChild(row);
+      });
+    }
+
+    var all = button(actions, 'Refresh all', function () { run(false); });
+    all.className = 'mme-primary';
+    var resumeButton = button(actions, 'Resume / retry', function () { run(true); });
+    var cancel = button(actions, 'Cancel refresh', function () {
+      if (refreshController) refreshController.abort(new DOMException('Cancelled', 'AbortError'));
+    });
+    cancel.hidden = true;
+    actions.appendChild(more);
+    var clear = button(menu, 'Clear highlight data', function () {
+      if (refreshController || !confirm('Clear locally saved highlight data?')) return;
+      clearStored(userId);
+      ['-refreshed', '-attempt'].forEach(function (key) { localStorage.removeItem(storageKey(userId) + key); });
+      rehighlight(userId);
+      render();
+      show('Saved highlight data cleared.');
+    });
+    button(menu, 'Export backup', async function () {
+      if (typeof window.showSaveFilePicker !== 'function') {
+        show('Save As is unavailable here. Open IMDb in a Chromium browser tab to choose a backup location.');
+        return;
       }
-      return next();
+      var data = JSON.stringify({ format: 'imdb-lists-marker', userId: userId,
+        stored: loadStored(userId), settings: preferences(userId) });
+      try {
+        var fileHandle = await window.showSaveFilePicker({
+          suggestedName: 'imdb-lists-marker-backup.json',
+          types: [{ description: 'IMDb Lists Marker backup', accept: { 'application/json': ['.json'] } }]
+        });
+        var writer = await fileHandle.createWritable();
+        try {
+          await writer.write(data);
+          await writer.close();
+        } catch (error) {
+          try { await writer.abort(); } catch (abortError) {}
+          throw error;
+        }
+        show('Backup saved.');
+      } catch (error) {
+        if (error.name !== 'AbortError') show('Could not save the backup. ' + error.message);
+      }
+    });
+    var file = document.createElement('input');
+    file.type = 'file';
+    file.accept = '.json,application/json';
+    file.hidden = true;
+    file.onchange = async function () {
+      var chosen = file.files[0];
+      file.value = '';
+      if (!chosen || refreshController) return;
+      try {
+        var backup = JSON.parse(await chosen.text());
+        if (backup.format !== 'imdb-lists-marker' || backup.userId !== userId) throw new Error('Backup belongs to a different account or format.');
+        var stored = backup.stored;
+        if (stored !== null && (!stored || !Array.isArray(stored.myLists) || !stored.myLists.every(function (list) {
+          return list && /^(ls\d+|watchlist|ratings|checkins)$/.test(list.id) &&
+            typeof list.name === 'string' && [TITLES, PEOPLE].includes(list.type) &&
+            list.ids && typeof list.ids === 'object' && !Array.isArray(list.ids) &&
+            Object.entries(list.ids).every(function (pair) {
+              return /^[a-z0-9]+$/.test(pair[0]) && pair[1] && typeof pair[1] === 'object' &&
+                ['', 'number'].includes(pair[1].m === '' || pair[1].m == null ? '' : typeof pair[1].m) &&
+                ['', 'number'].includes(pair[1].i === '' || pair[1].i == null ? '' : typeof pair[1].i);
+            });
+        }))) throw new Error('Invalid list data.');
+        if (refreshController) throw new Error('Wait for the current refresh to finish.');
+        if (!confirm('Import this backup and replace the saved settings and included lists?')) return;
+        if (stored) {
+          stored.myLists.forEach(function (list) { list.color = listColor(list.name, list.type); });
+          saveStored(userId, page.userName, stored.myLists, orderIndexes(stored.myLists), {});
+          renderedStored = stored;
+        }
+        savePreferences(backup.settings);
+        render();
+        show('Backup imported.');
+      } catch (error) { show('Import failed. ' + error.message); }
+    };
+    button(menu, 'Import backup', function () { file.click(); });
+    menu.append(clear);
+    button(menu, "What's this?", function () {
+      window.open(HELP_URL, '_blank', 'noopener,noreferrer');
+    });
+    body.append(header, controls, table, status, file);
+    bar.append(disclosure, body);
+    bar.addEventListener('focusout', function (event) {
+      if (more.open && event.relatedTarget && !more.contains(event.relatedTarget)) more.open = false;
+    });
+    heading.insertAdjacentElement('afterend', bar);
+
+    var scanTimer;
+    function renderVisibleLists() {
+      if (!bar.open) return;
+      var next = listsFromDocument(document).lists;
+      if (JSON.stringify(next) === JSON.stringify(visibleLists)) return;
+      visibleLists = next;
+      render();
+    }
+
+    bar.addEventListener('toggle', function () {
+      if (bar.open) renderVisibleLists();
+      else {
+        more.open = false;
+        clearTimeout(scanTimer);
+      }
+    });
+    var observer = new MutationObserver(function (changes) {
+      if (!bar.isConnected || location.pathname.replace(/\/$/, '') !== '/user/' + userId + '/lists') {
+        clearTimeout(scanTimer);
+        observer.disconnect();
+        return;
+      }
+      if (!bar.open) return;
+      var selector = 'a[href*="/list/ls"]';
+      function hasListLink(node) {
+        return node.nodeType === 1 &&
+          (node.matches(selector) || node.querySelector(selector));
+      }
+      if (!changes.some(function (change) {
+        if (bar.contains(change.target)) return false;
+        if (change.type === 'attributes') {
+          return hasListLink(change.target) || /\/list\/ls\d+/.test(change.oldValue || '');
+        }
+        return Array.from(change.addedNodes).some(hasListLink) ||
+          Array.from(change.removedNodes).some(hasListLink);
+      })) return;
+      clearTimeout(scanTimer);
+      scanTimer = setTimeout(renderVisibleLists, 150);
+    });
+    observer.observe(document.querySelector('main') || document.body, {
+      childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['href']
     });
   }
 
-  function loadOne(list, userId, show, keep) {
-    if (list.id === RATINGS) return loadRatings(userId, show, keep);
+  async function refreshData(page, show, resume, only) {
+    if (refreshController) throw new Error('A refresh is already running.');
+    var controller = new AbortController();
+    refreshController = controller;
+    var signal = controller.signal;
+    var lock = 'myMovies-lock-' + page.userId;
+    async function run() {
+      var userId = page.userId;
+      await verifyOwner(userId);
+      var previous = loadStored(userId) || { myLists: [], status: {} };
+      var status = Object.assign({}, previous.status);
+      var discovery = only ? { lists: [], complete: false } : await fetchCustomLists(userId);
+      var lists = builtInLists().concat(discovery.lists);
+      var old = new Map(previous.myLists.map(function (list) { return [list.id, list]; }));
+      if (!discovery.complete) {
+        var known = new Set(lists.map(function (list) { return list.id; }));
+        previous.myLists.forEach(function (list) { if (!known.has(list.id)) lists.push(list); });
+      }
+      if (only && !lists.some(function (list) { return list.id === only.id; })) lists.push(only);
+      lists = Array.from(new Map(lists.map(function (list) {
+        return [list.id, Object.assign({}, list, {
+          color: listColor(list.name, list.type), ids: (old.get(list.id) || {}).ids || {}
+        })];
+      })).values());
+      var work = lists.filter(function (list) {
+        return only ? only.id === list.id : !resume || !status[list.id] || status[list.id].state !== 'complete';
+      });
+      work.forEach(function (list) { status[list.id] = Object.assign({}, status[list.id], { state: 'pending' }); });
+      if (!only) status.discovery = discovery.complete ? 'complete' : 'unconfirmed';
+      function save() {
+        if (signal.aborted) throw signal.reason;
+        saveStored(userId, page.userName, lists, orderIndexes(lists), status);
+      }
+      save();
+      for (var index = 0; index < work.length; index++) {
+        var list = work[index];
+        show('Loading ' + (index + 1) + '/' + work.length + '  ' + list.name);
+        try {
+          var ids = await loadOne(list, userId, show);
+          await verifyOwner(userId);
+          list.ids = ids;
+          list.color = listColor(list.name, list.type);
+          status[list.id] = { state: 'complete', at: Date.now() };
+        } catch (error) {
+          if (signal.aborted) throw signal.reason;
+          status[list.id] = Object.assign({}, status[list.id], {
+            state: /incomplete/i.test(error.message) ? 'partial' : 'failed', error: error.message
+          });
+        }
+        save();
+      }
+      if (only) {
+        var result = status[only.id];
+        show(result.state === 'complete' ? 'Refreshed ' + only.name + '.' :
+          'Could not fully refresh ' + only.name + '. Previous data was kept. ' + result.error);
+        return;
+      }
+      var complete = discovery.complete && lists.every(function (list) {
+        return status[list.id] && status[list.id].state === 'complete';
+      });
+      if (complete) localStorage.setItem(storageKey(userId) + '-refreshed', String(Date.now()));
+      localStorage.setItem(storageKey(userId) + '-attempt', String(Date.now()));
+      show(complete ? 'Refresh complete.' : 'Refresh incomplete. Previous data was kept for unavailable lists.');
+    }
+    try {
+      if (navigator.locks) {
+        await navigator.locks.request(lock, { ifAvailable: true }, function (held) {
+          if (!held) throw new Error('Refresh is running in another tab.');
+          return run();
+        });
+      } else await run();
+    } finally {
+      refreshController = null;
+    }
+  }
+
+  function loadOne(list, userId, show) {
+    if (list.id === RATINGS) return loadRatings(userId, show);
     if (list.id === WATCHLIST) return collectPredefined('WATCH_LIST', userId);
     if (list.id === CHECKINS) return collectPredefined('CHECK_INS', userId);
     return loadCustomList(list, show);
@@ -804,6 +1192,7 @@
     var ids = {};
     var after = null;
     var pages = 0;
+    var cursors = new Set();
     var total = 0;
     var query = [
       'query ($userId: ID!, $after: String) {',
@@ -836,49 +1225,21 @@
         });
         total = conn.total || total;
         if (onCount) onCount(Object.keys(ids).length, total, ids);
-        var finished = !conn.pageInfo || !conn.pageInfo.hasNextPage || !conn.pageInfo.endCursor;
+        var finished = conn.pageInfo && conn.pageInfo.hasNextPage === false;
         if (finished) {
           var count = Object.keys(ids).length;
-          return { ids: ids, total: total, done: !total || count >= total };
+          return { ids: ids, total: total, done: (!total || count === total) && Object.keys(ids).every(function (code) { return ids[code].m; }) };
         }
-        after = conn.pageInfo.endCursor;
+        after = conn.pageInfo && conn.pageInfo.endCursor;
+        if (!after || cursors.has(after)) return { ids: ids, total: total, done: false };
+        cursors.add(after);
         return step();
       });
     }
     return step();
   }
 
-  function continueRatingsCursor(cursor, ids, onCount) {
-    var after = cursor;
-    var pages = 0;
-    var query = [
-      'query ($after: String) {',
-      '  advancedTitleSearch(first: 1000, after: $after) {',
-      '    total',
-      '    pageInfo { hasNextPage endCursor }',
-      '    edges { node { title { id ratingsSummary { aggregateRating } } } }',
-      '  }',
-      '}'
-    ].join('\n');
-    function step() {
-      if (!after || pages >= 80) return Promise.resolve(ids);
-      pages += 1;
-      return gql(query, { after: after }).then(function (json) {
-        var conn = json.data && json.data.advancedTitleSearch;
-        if (!conn || !(conn.edges || []).length) return ids;
-        var before = Object.keys(ids).length;
-        storeTitleEdges(ids, conn.edges);
-        if (onCount) onCount(Object.keys(ids).length, conn.total || 0, ids);
-        if (Object.keys(ids).length === before) return ids;
-        if (!conn.pageInfo || !conn.pageInfo.hasNextPage || !conn.pageInfo.endCursor) return ids;
-        after = conn.pageInfo.endCursor;
-        return step();
-      }, function () {
-        return ids;
-      });
-    }
-    return step();
-  }
+
 
   function collectRatingsPages(path, options) {
     options = options || {};
@@ -939,102 +1300,139 @@
         if (show) show(list.name + '  ' + count + (total ? ' / ' + total : ''));
       }
     }).then(function (page) {
-      if (page.hasList && Object.keys(page.ids).length) return page.ids;
+      if (page.hasList) return page.ids;
+      throw new Error('List page unavailable');
+    }).catch(function () {
       if (list.type === PEOPLE) return collectNames(list.id);
       return collectTitles(list.id);
     });
   }
 
-  function loadRatings(userId, show, keep) {
-    var savedAt = 0;
-    function note(count, total, ids) {
+  async function loadRatings(userId, show) {
+    function note(count, total) {
       if (show) show('Your ratings  ' + count + (total ? ' / ' + total : ''));
-      if (keep && ids && count - savedAt >= 1000) {
-        savedAt = count;
-        keep(ids);
-      }
     }
-    return collectRatingsFast(userId, note).then(function (remote) {
-      var count = Object.keys(remote.ids).length;
-      if (count && (remote.done || (remote.total && count >= remote.total))) return remote.ids;
-      return collectRatingsPages('/user/' + userId + '/ratings/', { onCount: note }).then(function (page) {
-        Object.keys(page.ids).forEach(function (code) {
-          if (!remote.ids[code]) remote.ids[code] = page.ids[code];
-        });
-        var have = Object.keys(remote.ids).length;
-        var goal = Math.max(page.total || 0, remote.total || 0);
-        if (!page.cursor || (goal && have >= goal)) return remote.ids;
-        return continueRatingsCursor(page.cursor, remote.ids, note);
-      });
-    }, function () {
-      return collectRatingsPages('/user/' + userId + '/ratings/', { onCount: note }).then(function (page) {
-        if (page.cursor && (!page.total || Object.keys(page.ids).length < page.total)) {
-          return continueRatingsCursor(page.cursor, page.ids, note);
-        }
-        if (Object.keys(page.ids).length) return page.ids;
-        return collectRatings(userId);
-      });
-    });
+    var remote;
+    try {
+      remote = await collectRatingsFast(userId, note);
+      if (remote.done) return remote.ids;
+    } catch (error) {}
+    try {
+      var ratings = await collectRatings(userId);
+      if ((!remote || !remote.total || Object.keys(ratings).length === remote.total) &&
+          Object.keys(ratings).every(function (code) { return ratings[code].m; })) return ratings;
+      throw new Error('Incomplete ratings');
+    } catch (error) {
+      var page = await collectRatingsPages('/user/' + userId + '/ratings/', { onCount: note });
+      var ids = remote ? Object.assign({}, page.ids, remote.ids) : page.ids;
+      var total = Math.max(page.total, remote && remote.total || 0);
+      if (page.hasList && total && Object.keys(ids).length === total &&
+          Object.keys(ids).every(function (code) { return ids[code].m; })) return ids;
+      throw new Error('Incomplete ratings. Previous ratings were retained.');
+    }
   }
 
-  function buildIndex(stored) {
-    var myLists = stored.myLists || [];
-    var order = stored.listOrder && stored.listOrder.length ? stored.listOrder : orderIndexes(myLists);
-    var maps = {};
-    maps[TITLES] = new Map();
-    maps[PEOPLE] = new Map();
-
-    myLists.forEach(function (list, listIndex) {
-      var map = maps[list.type];
-      if (!map || !list.ids) return;
-      Object.keys(list.ids).forEach(function (code) {
-        var rec = map.get(code);
-        if (!rec) {
-          rec = { color: '', lines: [], imdb: '' };
-          map.set(code, rec);
-        }
-        var entry = list.ids[code] || {};
-        var text = list.name;
-        if (list.name === 'Your ratings' && entry.m) {
-          text = 'Your ratings: ' + entry.m;
-          if (entry.i) text += ' (IMDb: ' + entry.i + ')';
-        }
-        if (entry.i && !rec.imdb) rec.imdb = entry.i;
-        rec.lines.push({ name: list.name, text: text, listIndex: listIndex });
+  function buildIndex(stored, settings) {
+    var options = settings.lists || {};
+    var lists = stored.myLists || [];
+    var order = stored.listOrder && stored.listOrder.length ? stored.listOrder : orderIndexes(lists);
+    var groups = { Titles: [], People: [] };
+    order.map(function (index, position) {
+      var list = lists[index];
+      var rank = list && (options[list.id] || {}).rank;
+      return { list: list, rank: rank == null ? position + 1 : rank };
+    }).sort(function (a, b) { return a.rank - b.rank; }).forEach(function (item) {
+      var list = item.list;
+      if (!list || !groups[list.type] || !list.ids) return;
+      var display = options[list.id] || {};
+      var colorName = display.colorName === true;
+      var showBadge = display.badge !== false && !(display.badge == null && display.hidden === true);
+      if (!colorName && !showBadge) return;
+      groups[list.type].push({
+        list: list, colorName: colorName, showBadge: showBadge,
+        color: display.color || paletteColor(list.color || listColor(list.name, list.type), settings.palette),
+        badgeLabel: list.id === WATCHLIST ? 'Watchlist' : list.id === RATINGS ? 'Rated' : list.name
       });
     });
 
-    [TITLES, PEOPLE].forEach(function (type) {
-      maps[type].forEach(function (rec) {
-        for (var p = 0; p < order.length; p++) {
-          var list = myLists[order[p]];
-          if (!list || !list.color) continue;
-          if (rec.lines.some(function (line) { return line.listIndex === order[p]; })) {
-            rec.color = list.color;
-            break;
+    function forType(type) {
+      var memo = new Map();
+      return { get: function (code) {
+        if (memo.has(code)) return memo.get(code);
+        var rec = { color: '', lines: [], imdb: '' };
+        groups[type].forEach(function (item) {
+          var list = item.list;
+          if (!Object.prototype.hasOwnProperty.call(list.ids, code)) return;
+          var entry = list.ids[code] || {};
+          var text = list.name;
+          if (list.id === RATINGS && entry.m) {
+            text += ': ' + entry.m;
+            if (entry.i) text += ' (IMDb: ' + entry.i + ')';
           }
-        }
-      });
-    });
+          if (entry.i && !rec.imdb) rec.imdb = entry.i;
+          if (item.colorName && !rec.color) rec.color = item.color;
+          rec.lines.push({ name: list.name, text: text, badgeLabel: item.badgeLabel,
+            color: item.color, showBadge: item.showBadge });
+        });
+        var result = rec.lines.length ? rec : undefined;
+        memo.set(code, result);
+        return result;
+      } };
+    }
 
+    var maps = {};
+    maps[TITLES] = forType(TITLES);
+    maps[PEOPLE] = forType(PEOPLE);
     return maps;
   }
 
-  function paint(el, color) {
-    if (!el || !el.style) return;
-    el.style.setProperty('color', color, 'important');
-    el.style.setProperty('font-weight', '700', 'important');
+  var painted = new Map();
+
+  function paletteColor(color, scheme) {
+    var dark = scheme === 'dark' || (scheme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+    var darkColors = { DarkGoldenRod: '#ffd666', Green: '#8ee49b', DarkGreen: '#9de693',
+      DarkMagenta: '#f4a3f4', DarkCyan: '#75dce5' };
+    return dark ? darkColors[color] || color : color;
   }
 
   function clearPaint(el) {
-    if (!el || !el.style) return;
-    el.style.removeProperty('background-color');
-    el.style.removeProperty('color');
-    el.style.removeProperty('font-weight');
-    el.style.removeProperty('border-radius');
-    if (!el.querySelectorAll) return;
-    var kids = el.querySelectorAll('*');
-    for (var i = 0; i < kids.length; i++) kids[i].style.removeProperty('color');
+    var record = painted.get(el);
+    if (!record) return;
+    el.classList.remove('imdb-mme-mark');
+    if (record.color) el.style.setProperty('--imdb-mme-color', record.color, record.priority);
+    else el.style.removeProperty('--imdb-mme-color');
+    if (record.badges) record.badges.forEach(function (badge) { badge.remove(); });
+    el.classList.remove('imdb-mme-colored');
+    if (record.tab) el.removeAttribute('tabindex');
+    painted.delete(el);
+  }
+
+  function paint(el, rec) {
+    var prior = painted.get(el);
+    if (prior && prior.rec === rec) return;
+    clearPaint(el);
+    var record = { rec: rec, color: el.style.getPropertyValue('--imdb-mme-color'),
+      priority: el.style.getPropertyPriority('--imdb-mme-color') };
+    painted.set(el, record);
+    el.classList.add('imdb-mme-mark');
+    if (rec.color) {
+      el.classList.add('imdb-mme-colored');
+      el.style.setProperty('--imdb-mme-color', rec.color);
+    }
+    if (el.tagName === 'H1' && !el.hasAttribute('tabindex')) {
+      el.tabIndex = 0;
+      record.tab = true;
+    }
+    if (el.textContent.trim()) {
+      record.badges = rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
+        var chip = document.createElement('span');
+        chip.className = 'imdb-mme-badge';
+        chip.textContent = line.badgeLabel;
+        chip.style.setProperty('color', line.color, 'important');
+        el.appendChild(chip);
+        return chip;
+      });
+    }
   }
 
   function ensureTip() {
@@ -1042,6 +1440,7 @@
     if (tip) return tip;
     tip = document.createElement('div');
     tip.id = 'imdb-mme-tip';
+    tip.setAttribute('role', 'tooltip');
     tip.style.cssText = [
       'position: fixed',
       'z-index: 100000',
@@ -1104,117 +1503,120 @@
     if (tip) tip.style.display = 'none';
   }
 
-  function bindTip(el, rec) {
-    if (el.dataset.mmeTip === '1') return;
-    el.dataset.mmeTip = '1';
-    el.addEventListener('mouseover', function (event) { showTip(rec, event); });
-    el.addEventListener('mousemove', moveTip);
-    el.addEventListener('mouseout', hideTip);
+  var tipTarget;
+  var highlightObserver;
+  var initialized = false;
+  var currentUser = '';
+
+  function openTip(el, point) {
+    if (tipTarget && tipTarget !== el) hideActiveTip();
+    tipTarget = el;
+    var described = (el.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+    if (!described.includes('imdb-mme-tip')) described.push('imdb-mme-tip');
+    el.setAttribute('aria-describedby', described.join(' '));
+    showTip(painted.get(el).rec, point);
   }
 
-  function highlightAnchor(anchor, maps) {
-    if (!anchor || anchor.dataset.mme === '1') return;
-    var path = anchor.pathname || '';
-    var titleMatch = TITLE_PATH.exec(path);
-    var nameMatch = !titleMatch && NAME_PATH.exec(path);
-    if (!titleMatch && !nameMatch) return;
-    anchor.dataset.mme = '1';
-    var rec = titleMatch
-      ? maps[TITLES].get(encodePathNumber(titleMatch[1]))
-      : maps[PEOPLE].get(encodePathNumber(nameMatch[1]));
-    if (!rec || !rec.color) return;
-    paint(anchor, rec.color);
-    bindTip(anchor, rec);
-  }
-
-  function highlightAdded(root, maps) {
-    if (!root || root.nodeType !== 1) return;
-    if (root.tagName === 'A') highlightAnchor(root, maps);
-    var anchors = root.querySelectorAll ? root.querySelectorAll('a[href]') : [];
-    for (var i = 0; i < anchors.length; i++) highlightAnchor(anchors[i], maps);
-  }
-
-  function highlightCurrentPage(maps) {
-    var path = location.pathname;
-    var titleMatch = TITLE_PATH.exec(path);
-    var nameMatch = !titleMatch && NAME_PATH.exec(path);
-    var rec = null;
-    if (titleMatch) rec = maps[TITLES].get(encodePathNumber(titleMatch[1]));
-    else if (nameMatch) rec = maps[PEOPLE].get(encodePathNumber(nameMatch[1]));
-    if (!rec || !rec.color) return;
-    var heading = document.querySelector('h1');
-    if (!heading) return;
-    paint(heading, rec.color);
-    var span = heading.querySelector('span');
-    if (span) paint(span, rec.color);
-    bindTip(heading, rec);
-  }
-
-  var highlightObserver = null;
-
-  function startHighlight(stored) {
-    if (highlightObserver) highlightObserver.disconnect();
-    var maps = buildIndex(stored);
-    if (!maps[TITLES].size && !maps[PEOPLE].size) return;
-
-    var anchors = document.querySelectorAll('a[href]');
-    for (var i = 0; i < anchors.length; i++) highlightAnchor(anchors[i], maps);
-    highlightCurrentPage(maps);
-
-    var pending = [];
-    var scheduled = false;
-    function flush() {
-      scheduled = false;
-      var batch = pending;
-      pending = [];
-      for (var n = 0; n < batch.length; n++) highlightAdded(batch[n], maps);
+  function hideActiveTip() {
+    if (tipTarget) {
+      var ids = (tipTarget.getAttribute('aria-describedby') || '').split(/\s+/).filter(function (id) {
+        return id && id !== 'imdb-mme-tip';
+      });
+      if (ids.length) tipTarget.setAttribute('aria-describedby', ids.join(' '));
+      else tipTarget.removeAttribute('aria-describedby');
+      tipTarget = null;
     }
+    hideTip();
+  }
 
-    highlightObserver = new MutationObserver(function (mutations) {
-      for (var m = 0; m < mutations.length; m++) {
-        var nodes = mutations[m].addedNodes;
-        for (var n = 0; n < nodes.length; n++) {
-          if (nodes[n].nodeType === 1) pending.push(nodes[n]);
-        }
-      }
-      if (!scheduled && pending.length) {
-        scheduled = true;
-        requestAnimationFrame(flush);
-      }
+  function initializeHighlight() {
+    if (initialized) return;
+    initialized = true;
+    var style = document.createElement('style');
+    style.textContent = '.imdb-mme-colored, h1.imdb-mme-colored > span:not(.imdb-mme-badge) {color:var(--imdb-mme-color)!important;font-weight:700!important}' +
+      '.imdb-mme-badge{display:inline-block;margin-inline-start:.45em;padding:0 .35em;border:1px solid;border-radius:.3em;font-size:.7em}';
+    document.head.appendChild(style);
+    document.addEventListener('mouseover', function (event) {
+      var el = event.target.closest && event.target.closest('.imdb-mme-mark');
+      if (painted.has(el) && el !== tipTarget) openTip(el, event);
     });
-    highlightObserver.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener('mousemove', function (event) { if (tipTarget) moveTip(event); });
+    document.addEventListener('mouseout', function (event) {
+      if (tipTarget && !tipTarget.contains(event.relatedTarget)) hideActiveTip();
+    });
+    document.addEventListener('focusin', function (event) {
+      if (!painted.has(event.target)) return;
+      var rect = event.target.getBoundingClientRect();
+      openTip(event.target, { clientX: rect.left, clientY: rect.bottom });
+    });
+    document.addEventListener('focusout', hideActiveTip);
+    document.addEventListener('keydown', function (event) { if (event.key === 'Escape') hideActiveTip(); });
+  }
+
+  function startHighlight(stored, settings) {
+    if (highlightObserver) highlightObserver.disconnect();
+    hideActiveTip();
+    painted.forEach(function (_, el) { clearPaint(el); });
+    if (!stored) return;
+    initializeHighlight();
+    var maps = buildIndex(stored, settings);
+    var heading;
+    var pending = new Set();
+    var frame;
+    function getRecord(path) {
+      var title = TITLE_PATH.exec(path);
+      var person = !title && NAME_PATH.exec(path);
+      if (title) return maps[TITLES].get(encodePathNumber(title[1]));
+      if (person) return maps[PEOPLE].get(encodePathNumber(person[1]));
+    }
+    function anchor(el) {
+      var rec = el.origin === location.origin && getRecord(el.pathname);
+      if (rec) paint(el, rec);
+      else clearPaint(el);
+    }
+    function scan(root) {
+      if (root.tagName === 'A') anchor(root);
+      root.querySelectorAll('a[href]').forEach(anchor);
+    }
+    function flush() {
+      frame = 0;
+      if (observer !== highlightObserver) return;
+      painted.forEach(function (_, el) {
+        if (!el.isConnected) {
+          if (el === tipTarget) hideActiveTip();
+          clearPaint(el);
+        }
+      });
+      pending.forEach(function (root) { if (root.isConnected) scan(root); });
+      pending.clear();
+      var next = document.querySelector('h1');
+      if (heading !== next) clearPaint(heading);
+      heading = next;
+      var rec = getRecord(location.pathname);
+      if (heading && rec) paint(heading, rec);
+      else clearPaint(heading);
+    }
+    pending.add(document.body);
+    var observer = new MutationObserver(function (changes) {
+      changes.forEach(function (change) {
+        if (change.type === 'attributes') pending.add(change.target);
+        change.addedNodes.forEach(function (node) { if (node.nodeType === 1) pending.add(node); });
+      });
+      if (!frame) frame = requestAnimationFrame(flush);
+    });
+    highlightObserver = observer;
+    flush();
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
+    window.addEventListener('popstate', function () { if (observer === highlightObserver) flush(); }, { once: true });
   }
 
   function rehighlight(userId) {
-    var stored = loadStored(userId);
-    if (!stored) return;
-    var marked = document.querySelectorAll('[data-mme]');
-    for (var i = 0; i < marked.length; i++) {
-      delete marked[i].dataset.mme;
-      clearPaint(marked[i]);
-    }
-    startHighlight(stored);
+    if (currentUser && currentUser !== userId) return;
+    currentUser = userId;
+    startHighlight(loadStored(userId), preferences(userId));
   }
 
-  function maybeAutoRefresh() {
-    if (!isLoggedIn()) return;
-    var userId = localStorage.getItem('myMovies-active-user');
-    if (!userId) return;
-    var last = Number(localStorage.getItem('myMovies-refreshed-at') || 0);
-    if (!last || Date.now() - last < DAY_MS) return;
-    var lock = Number(localStorage.getItem('myMovies-refresh-lock') || 0);
-    if (lock && Date.now() - lock < 10 * 60 * 1000) return;
-    localStorage.setItem('myMovies-refresh-lock', String(Date.now()));
-    refreshData({
-      userId: userId,
-      userName: localStorage.getItem('myMovies-active-name') || ''
-    }, function () {}).then(function () {
-      localStorage.removeItem('myMovies-refresh-lock');
-      rehighlight(userId);
-    }, function () {
-      localStorage.removeItem('myMovies-refresh-lock');
-    });
-  }
+
 
   var onListsPage = LISTS_PATH.test(location.pathname);
   if (onListsPage) {
@@ -1226,11 +1628,15 @@
     }
   }
 
+  if (currentUser) {
+    if (loadStored(currentUser)) rehighlight(currentUser);
+    return;
+  }
   if (!isLoggedIn()) return;
   var activeUser = localStorage.getItem('myMovies-active-user');
   if (!activeUser) return;
-  var stored = loadStored(activeUser);
-  if (!stored) return;
-  startHighlight(stored);
-  maybeAutoRefresh();
+  if (!loadStored(activeUser)) return;
+  verifyOwner(activeUser).then(function () {
+    rehighlight(activeUser);
+  }).catch(function () {});
 })();
