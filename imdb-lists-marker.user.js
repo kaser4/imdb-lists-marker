@@ -2,10 +2,10 @@
 // @name          IMDb Lists Marker
 // @description   Mark titles and people in your IMDb lists with colored badges or names
 // @namespace     http://www.flickr.com/photos/ricardo_ferreira/2502798105/
-// @homepageURL   https://github.com/kaser4/imdb-lists-marker
+// @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.77
+// @version       1.78
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.77';
+  var VERSION = '1.78';
   var HELP_URL = 'https://greasyfork.org/en/scripts/607596-imdb-lists-marker';
   var GQL = 'https://caching.graphql.imdb.com/';
   var PAGE_SIZE = 250;
