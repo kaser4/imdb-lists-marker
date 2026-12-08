@@ -1,15 +1,13 @@
 // ==UserScript==
 // @name          IMDb Lists Marker
-// @description   Emphasize the links for movies and people in your IMDb lists
+// @description   Mark titles and people in your IMDb lists with colored badges or names
 // @namespace     http://www.flickr.com/photos/ricardo_ferreira/2502798105/
-// @homepageURL   https://openuserjs.org/scripts/AltoRetrato/IMDb_My_Movies_enhancer
+// @homepageURL   https://github.com/kaser4/imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.76
+// @version       1.77
 // @match         https://*.imdb.com/*
-// @match         http://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
-// @exclude       http://*.imdb.com/images/*
 // @grant         none
 // @inject-into   page
 // @noframes
@@ -17,16 +15,13 @@
 // ==/UserScript==
 //
 // Based on IMDb 'My Movies' enhancer by Ricardo Mendonça Ferreira (AltoRetrato),
-// GPL-3.0-or-later. Version 1.54 replaces the removed /export CSV links with the
-// list queries the IMDb site uses now. Highlight data is still stored in the
-// browser and applied locally, so opening a page does not download the lists again.
+// The legacy namespace is a userscript ID. Keep it for in-place upgrades.
 
 (function () {
   'use strict';
 
-  var VERSION = '1.76';
+  var VERSION = '1.77';
   var HELP_URL = 'https://greasyfork.org/en/scripts/607596-imdb-lists-marker';
-  var DAY_MS = 24 * 60 * 60 * 1000;
   var GQL = 'https://caching.graphql.imdb.com/';
   var PAGE_SIZE = 250;
   var MAX_PAGES = 260;
@@ -159,7 +154,6 @@
       myLists: myLists
     }));
     localStorage.setItem('myMovies-active-user', userId);
-    localStorage.setItem('myMovies-active-name', userName || '');
   }
 
   function clearStored(userId) {
@@ -429,12 +423,12 @@
     }
     function step() {
       if (page > MAX_HTML_PAGES) return Promise.reject(new Error('Incomplete pagination'));
-      var requestPath = page === 1 ? listPath : (options.ratings ? pageOnly(listPath, page) : listPagePath(listPath, page));
+      var requestPath = page === 1 ? listPath : listPagePath(listPath, page);
       return readListPayload(requestPath).then(function (pack) {
         if (!pack.hasList && page === 1) return finish(false);
         if (!pack.hasList) throw new Error('List page missing');
         if (page === 1 && pack.finalPath) listPath = pack.finalPath;
-        if (!options.ratings && page === 1 && pack.listId && pack.listId.indexOf('ls') === 0) {
+        if (page === 1 && pack.listId && pack.listId.indexOf('ls') === 0) {
           listPath = '/list/' + pack.listId + '/';
         }
         var before = Object.keys(ids).length;
@@ -985,7 +979,7 @@
     var clear = button(menu, 'Clear highlight data', function () {
       if (refreshController || !confirm('Clear locally saved highlight data?')) return;
       clearStored(userId);
-      ['-refreshed', '-attempt'].forEach(function (key) { localStorage.removeItem(storageKey(userId) + key); });
+      localStorage.removeItem(storageKey(userId) + '-refreshed');
       rehighlight(userId);
       render();
       show('Saved highlight data cleared.');
@@ -1166,7 +1160,6 @@
         return status[list.id] && status[list.id].state === 'complete';
       });
       if (complete) localStorage.setItem(storageKey(userId) + '-refreshed', String(Date.now()));
-      localStorage.setItem(storageKey(userId) + '-attempt', String(Date.now()));
       show(complete ? 'Refresh complete.' : 'Refresh incomplete. Previous data was kept for unavailable lists.');
     }
     try {
@@ -1252,7 +1245,6 @@
       var total = first.total || Object.keys(ids).length;
       var lastPage = Math.max(1, Math.ceil(total / pageSize));
       if (lastPage > MAX_HTML_PAGES) lastPage = MAX_HTML_PAGES;
-      var cursor = first.endCursor || '';
       var seenFirst = {};
       var firstTitle = titleFromEdge(first.titleEdges[0]);
       if (firstTitle) seenFirst[firstTitle.id] = true;
@@ -1273,7 +1265,6 @@
           misses = 0;
           if (marker) seenFirst[marker.id] = true;
           storeTitleEdges(ids, pack.titleEdges);
-          if (pack.endCursor) cursor = pack.endCursor;
           if (pack.total && pack.total > total) {
             total = pack.total;
             lastPage = Math.min(MAX_HTML_PAGES, Math.max(lastPage, Math.ceil(total / pageSize)));
@@ -1288,7 +1279,7 @@
         });
       }
       return runBatch().then(function () {
-        return { ids: ids, hasList: true, total: total, cursor: cursor };
+        return { ids: ids, hasList: true, total: total };
       });
     });
   }
