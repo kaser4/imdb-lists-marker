@@ -14,7 +14,7 @@
 // @run-at        document-idle
 // ==/UserScript==
 //
-// Based on IMDb 'My Movies' enhancer by Ricardo Mendonça Ferreira (AltoRetrato),
+// Based on IMDb 'My Movies' enhancer by Ricardo Mendonça Ferreira (AltoRetrato).
 // The legacy namespace is a userscript ID. Keep it for in-place upgrades.
 
 (function () {
