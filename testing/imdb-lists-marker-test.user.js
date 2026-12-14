@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.10
+// @version       1.79.11
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -174,7 +174,8 @@
   var refreshController = null;
 
   async function request(url, options, read) {
-    var signal = refreshController && refreshController.signal;
+    var refresh = refreshController;
+    var signal = refresh && refresh.signal;
     for (var attempt = 0; ; attempt++) {
       if (signal && signal.aborted) throw signal.reason;
       var controller = new AbortController();
@@ -184,8 +185,13 @@
       try {
         var response = await fetch(url, Object.assign({}, options, { signal: controller.signal }));
         if (!response.ok) {
-          var error = new Error('HTTP ' + response.status);
-          error.permanent = response.status !== 429 && response.status < 500;
+          var limited = response.status === 429;
+          var error = new Error(limited
+            ? 'IMDb rate limit reached (HTTP 429). Refresh stopped. Saved items were kept. Try again manually later.'
+            : 'HTTP ' + response.status);
+          error.permanent = response.status < 500;
+          // Cancel parallel requests and block fallback requests for this refresh.
+          if (limited && refresh) refresh.abort(error);
           throw error;
         }
         return await read(response);
