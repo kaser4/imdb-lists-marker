@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.13
+// @version       1.79.14
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -38,7 +38,7 @@
 
   var TITLE_PATH = /^\/title\/tt0*(\d+)\/?$/;
   var NAME_PATH = /^\/name\/nm0*(\d+)\/?$/;
-  var LISTS_PATH = /^\/user\/(ur\d+)\/lists\/?$/;
+  var LISTS_PATH = /^\/user\/(ur\d+|p\.[a-zA-Z0-9_-]+)\/lists\/?$/;
 
   var customColors = {
     'Your Watchlist': 'DarkGoldenRod',
@@ -388,9 +388,20 @@
 
   async function verifyOwner(userId, signal) {
     if (!/^ur\d+$/.test(userId)) throw new Error('Invalid account');
-    var loaded = await fetchHtml('/user/' + userId + '/lists/', signal);
+    return verifyListsRoute(userId, signal);
+  }
+
+  // Public p. URLs can refer to profiles stored under numeric ur IDs.
+  // Accept that mapping only from the document for this exact route.
+  function matchesListsProfile(routeId, userId) {
+    return routeId === userId || (routeId.startsWith('p.') && /^ur\d+$/.test(userId));
+  }
+
+  async function verifyListsRoute(routeId, signal) {
+    var loaded = await fetchHtml('/user/' + routeId + '/lists/', signal);
     var page = listsPageInfo(pageProps(loaded.html));
-    if (!page || page.isOwner !== true || page.userId !== userId) {
+    if (!page || page.isOwner !== true || !matchesListsProfile(routeId, page.userId) ||
+        (routeId.startsWith('p.') && LISTS_PATH.exec(loaded.finalPath)?.[1] !== routeId)) {
       throw new Error('Open your own IMDb lists page to connect this account.');
     }
     return page;
@@ -684,7 +695,7 @@
 
   async function fetchCustomLists(userId) {
     var live = null;
-    if (LISTS_PATH.exec(location.pathname)?.[1] === userId) {
+    if (listsView?.userId === userId) {
       try { live = readListsPage(); } catch (error) {}
     }
     var visible = live && live.isOwner === true && live.userId === userId ? listsFromDocument(document).lists : [];
@@ -1809,7 +1820,7 @@
   // Only watch for a delayed or replaced heading while visiting a lists page.
   var listsView, startupCheck;
   var previousListsData = new WeakSet();
-  function watchListsPage(userId, initial) {
+  function watchListsPage(routeId, initial) {
     var dataNode = null, page, panel, heading, lookup;
     var frame = null;
 
@@ -1835,7 +1846,9 @@
     }
 
     function connect(owner) {
+      if (page && page.userId !== owner.userId) removePanel();
       page = owner;
+      var userId = owner.userId;
       if (currentUser !== userId) {
         currentUser = userId;
         rehighlight(userId);
@@ -1850,22 +1863,25 @@
       if (dataNode) textObserver.observe(dataNode, { characterData: true });
       var live;
       try { live = readListsPage(); } catch (error) {}
-      var matches = live && live.userId === userId;
+      // After in-page navigation, the bootstrap JSON can belong to a different
+      // public URL. A numeric ID alone cannot connect it to the new p. route.
+      var matches = live && (live.userId === routeId ||
+        (initial && matchesListsProfile(routeId, live.userId)));
       if (matches && live.isOwner === true && !previousListsData.has(dataNode)) {
         connect(live);
         return;
       }
       removePanel();
       page = null;
-      if ((matches && live.isOwner === false) || !isLoggedIn()) return;
+      if ((matches && live.isOwner === false) || (live?.isOwner !== true && !isLoggedIn())) return;
 
       // Next.js can keep the original page's JSON after a client-side transition.
       // Check ownership once for this visit, without starting a list refresh.
       lookup = new AbortController();
       var signal = lookup.signal;
       // A startup request can be shared only until a profile has been connected.
-      var pending = !currentUser && userId === activeUser && startupCheck;
-      var check = pending || verifyOwner(userId, signal);
+      var pending = !currentUser && routeId === activeUser && startupCheck;
+      var check = pending || verifyListsRoute(routeId, signal);
       check.then(function (owner) {
         if (!signal.aborted) connect(owner);
       }).catch(function () {});
@@ -1893,7 +1909,8 @@
     if (initial) checkPage();
     else schedule();
     return {
-      userId: userId,
+      routeId: routeId,
+      get userId() { return page?.userId; },
       dispose: function () {
         // A restored URL can still have the old owner's bootstrap data.
         if (dataNode) previousListsData.add(dataNode);
@@ -1907,10 +1924,10 @@
   }
 
   function followListsPage(initial) {
-    var userId = LISTS_PATH.exec(location.pathname)?.[1];
-    if (userId === listsView?.userId) return;
+    var routeId = LISTS_PATH.exec(location.pathname)?.[1];
+    if (routeId === listsView?.routeId) return;
     if (listsView) listsView.dispose();
-    listsView = userId ? watchListsPage(userId, initial === true) : null;
+    listsView = routeId ? watchListsPage(routeId, initial === true) : null;
   }
 
   if (window.navigation) {
@@ -1931,7 +1948,7 @@
   if (currentUser) return;
   if (!isLoggedIn()) return;
   var activeUser = localStorage.getItem('myMovies-active-user');
-  if (!activeUser || activeUser === listsView?.userId) return;
+  if (!activeUser || activeUser === listsView?.routeId) return;
   // Check only for the key here. Read the latest list data once, after verification.
   if (!Object.prototype.hasOwnProperty.call(localStorage, storageKey(activeUser))) return;
   startupCheck = verifyOwner(activeUser);
