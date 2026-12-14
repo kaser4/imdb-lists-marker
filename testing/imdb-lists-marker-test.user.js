@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.16
+// @version       1.79.17
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -754,6 +754,8 @@
     return order;
   }
 
+  var BADGE_CSS = 'display:inline-block;margin-inline-start:.45em;padding:0 .35em;border:1px solid;border-radius:.3em;font-size:.7em';
+
   function installPanelStyle() {
     if (document.getElementById('imdb-mme-panel-style')) return;
     var style = document.createElement('style');
@@ -775,15 +777,23 @@
       '#imdb-mme-bar .mme-title{font-size:21px;font-weight:750;margin:0;line-height:1.2}',
       '#imdb-mme-bar .mme-controls{padding:10px 0;color:var(--mme-muted)}',
       '#imdb-mme-bar .mme-controls p{margin:0}#imdb-mme-bar .mme-controls select{margin-inline-start:8px}',
-      '#imdb-mme-bar .mme-rating-option{display:inline-flex;align-items:center;gap:8px;cursor:pointer}',
+      '#imdb-mme-bar .mme-preview{margin:2px 0 12px;border:1px solid var(--mme-line);border-radius:6px;overflow:hidden}',
+      '#imdb-mme-bar .mme-preview-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:#232427;padding:8px 12px}',
+      '#imdb-mme-bar .mme-preview-head strong{margin-inline-end:auto}',
+      '#imdb-mme-bar .mme-preview-actions{display:flex;flex-wrap:wrap;gap:8px;margin-inline-start:auto}',
+      '#imdb-mme-bar .mme-save-state{color:var(--mme-gold);font-size:12px}',
+      '#imdb-mme-preview{padding:14px 12px;font-size:19px;color:#202124;background:#fff;overflow-wrap:anywhere}',
+      '#imdb-mme-preview.mme-dark{color:#f5f5f6;background:#101112}',
+      '#imdb-mme-preview>div+div{margin-top:8px}',
+      '#imdb-mme-preview .mme-sample-badge{', BADGE_CSS, ';max-width:100%}',
       '#imdb-mme-bar button,#imdb-mme-bar summary,#imdb-mme-bar select,#imdb-mme-bar input[type=number]{',
       'font:inherit;color:#f5f5f6;background:#202124;border:1px solid #62656a;border-radius:6px;',
       'padding:5px 10px;min-height:31px}',
       '#imdb-mme-bar button,#imdb-mme-bar summary,#imdb-mme-bar select{cursor:pointer}',
       '#imdb-mme-bar button:hover:not(:disabled),#imdb-mme-bar summary:hover{background:#353639}',
       '#imdb-mme-bar button:disabled{opacity:.55;cursor:default}',
-      '#imdb-mme-bar button.mme-primary{background:var(--mme-gold);color:#181406;border-color:var(--mme-gold);font-weight:700}',
-      '#imdb-mme-bar button.mme-primary:hover:not(:disabled){background:#f8d77c}',
+      '#imdb-mme-bar button.mme-primary,#imdb-mme-bar button.mme-save{background:var(--mme-gold);color:#181406;border-color:var(--mme-gold);font-weight:700}',
+      '#imdb-mme-bar button.mme-primary:hover:not(:disabled),#imdb-mme-bar button.mme-save:hover:not(:disabled){background:#f8d77c}',
       '#imdb-mme-bar :focus-visible{outline:2px solid var(--mme-gold);outline-offset:2px}',
       '#imdb-mme-bar .mme-more{position:relative}',
       '#imdb-mme-bar .mme-menu{position:absolute;z-index:5;inset-inline-end:0;top:calc(100% + 5px);',
@@ -851,6 +861,29 @@
     status.setAttribute('role', 'status');
     var controls = document.createElement('div');
     controls.className = 'mme-controls';
+    var previewBox = document.createElement('section');
+    previewBox.className = 'mme-preview';
+    previewBox.setAttribute('aria-label', 'Live preview');
+    var previewHead = document.createElement('div');
+    previewHead.className = 'mme-preview-head';
+    var previewTitle = document.createElement('strong');
+    previewTitle.textContent = 'Live preview';
+    var saveState = document.createElement('span');
+    saveState.className = 'mme-save-state';
+    saveState.setAttribute('role', 'status');
+    var discard = makeButton('Discard', 'Discard unsaved appearance changes', function () {
+      edits.clear();
+      syncControls(preferences(userId));
+    });
+    var save = makeButton('Save changes', 'Save appearance changes', saveAppearance);
+    save.className = 'mme-save';
+    var previewActions = document.createElement('div');
+    previewActions.className = 'mme-preview-actions';
+    previewActions.append(discard, save);
+    previewHead.append(previewTitle, saveState, previewActions);
+    var preview = document.createElement('div');
+    preview.id = 'imdb-mme-preview';
+    previewBox.append(previewHead, preview);
     var table = document.createElement('div');
     table.className = 'mme-table';
     var more = document.createElement('details');
@@ -866,6 +899,8 @@
     var running = false;
     var renderedStored;
     var visibleLists;
+    // Keep only unsaved fields in this panel, including across list re-renders.
+    var edits = new Map();
 
     function show(message) {
       status.textContent = message;
@@ -902,7 +937,7 @@
     }
 
     function validSettings(input) {
-      var clean = { palette: 'auto', showMyRating: input?.showMyRating === true, lists: {} };
+      var clean = { palette: 'auto', lists: {} };
       if (input && ['auto', 'light', 'dark'].includes(input.palette)) clean.palette = input.palette;
       Object.entries(input && input.lists || {}).forEach(function (pair) {
         var id = pair[0], item = pair[1];
@@ -917,44 +952,100 @@
       return clean;
     }
 
-    function savePreferences(settings, labelsOnly) {
+    function withEdits(saved) {
+      var draft = validSettings(saved);
+      edits.forEach(function (edit) {
+        var target = edit.id ? (draft.lists[edit.id] ||= {}) : draft;
+        target[edit.key] = edit.value;
+      });
+      return draft;
+    }
+
+    function savePreferences(settings, imported) {
       var clean = validSettings(settings);
       localStorage.setItem(storageKey(userId) + '-settings', JSON.stringify(clean));
-      if (labelsOnly && syncHighlights) syncHighlights(clean);
+      edits.clear();
+      if (!imported && syncHighlights) syncHighlights(clean);
       else startHighlight(renderedStored, clean);
+      return clean;
+    }
+
+    function saveAppearance() {
+      if (!edits.size || !bar.isConnected || currentUser !== userId) return;
+      // Preserve unrelated changes saved by another tab while the preview was open.
+      try {
+        var clean = savePreferences(withEdits(preferences(userId)));
+        syncControls(clean);
+        saveState.textContent = 'Saved';
+      } catch (error) {
+        saveState.textContent = 'Could not save changes.';
+      }
     }
 
     function render() {
       controls.replaceChildren();
       table.replaceChildren();
-      var settings = validSettings(preferences(userId));
+      var saved = validSettings(preferences(userId));
+      var settings = withEdits(saved);
       var syncRows = [];
       var stored = loadStored(userId);
       renderedStored = stored;
+      var rows = settingsLists(visibleLists, stored);
+      // Use the same colors, priorities and badge names as real links, with
+      // one synthetic entry per list. No saved titles are read while editing.
+      var sample = { myLists: rows.map(function (list) {
+        return { id: list.id, name: list.name, type: list.type, color: list.color, ids: { sample: {} } };
+      }) };
+      var hasPeople = rows.some(function (list) { return list.type === PEOPLE; });
+
+      function updatePreview() {
+        var maps = buildIndex(sample, settings);
+        function example(type, label) {
+          var line = document.createElement('div');
+          var name = document.createElement('span');
+          name.textContent = label;
+          line.appendChild(name);
+          var rec = maps[type].get('sample');
+          if (rec?.color) {
+            name.style.color = rec.color;
+            name.style.fontWeight = '700';
+          }
+          rec?.lines.forEach(function (item) {
+            if (item.showBadge) line.appendChild(makeBadge(item, 'mme-sample-badge'));
+          });
+          return line;
+        }
+        var examples = [example(TITLES, 'Example title')];
+        if (hasPeople) examples.push(example(PEOPLE, 'Example person'));
+        preview.classList.toggle('mme-dark', darkPalette(settings.palette));
+        preview.replaceChildren(...examples);
+        save.disabled = discard.disabled = !edits.size;
+        var message = edits.size ? 'Unsaved changes' : '';
+        if (saveState.textContent !== message) saveState.textContent = message;
+      }
+
+      function edit(id, key, value, fallback) {
+        var field = id + '.' + key;
+        var original = id ? saved.lists[id]?.[key] ?? fallback : saved[key];
+        if (value === original) edits.delete(field);
+        else edits.set(field, { id: id, key: key, value: value });
+        var target = id ? settings.lists[id] : settings;
+        target[key] = value;
+        if (!id) syncRows.forEach(function (update) { update(); });
+        updatePreview();
+      }
+
       var palette = document.createElement('select');
       palette.setAttribute('aria-label', 'Color scheme');
       ['auto', 'light', 'dark'].forEach(function (value) { palette.add(new Option(value, value)); });
       palette.value = settings.palette;
-      palette.onchange = function () { settings.palette = palette.value; savePreferences(settings); };
+      palette.onchange = function () { edit('', 'palette', palette.value); };
       var paletteLabel = document.createElement('label');
       paletteLabel.append('Color scheme ', palette);
-      var ratingSwitch = document.createElement('input');
-      ratingSwitch.type = 'checkbox';
-      ratingSwitch.className = 'mme-switch';
-      ratingSwitch.setAttribute('role', 'switch');
-      ratingSwitch.checked = settings.showMyRating;
-      ratingSwitch.onchange = function () {
-        settings.showMyRating = ratingSwitch.checked;
-        savePreferences(settings, true);
-      };
-      var ratingLabel = document.createElement('label');
-      ratingLabel.className = 'mme-rating-option';
-      ratingLabel.title = 'Show your saved rating on the Rated badge, for example Rated 8/10.';
-      ratingLabel.append('Show my rating', ratingSwitch);
       var last = Number(localStorage.getItem(storageKey(userId) + '-refreshed'));
       var date = document.createElement('p');
       date.textContent = 'Last full refresh: ' + (last ? new Date(last).toLocaleString() : 'Never');
-      controls.append(date, ratingLabel, paletteLabel);
+      controls.append(date, paletteLabel);
       var headings = document.createElement('div');
       headings.className = 'mme-row mme-labels';
       ['List', 'Color', 'Priority', 'Color name', 'Show badge', ''].forEach(function (label, index) {
@@ -968,10 +1059,9 @@
         element.append(content);
         return element;
       }
-      settingsLists(visibleLists, stored).forEach(function (list, index) {
+      rows.forEach(function (list, index) {
         var row = document.createElement('div');
         row.className = 'mme-row';
-        var item;
         var state = stored && stored.status && stored.status[list.id];
         var detail = list.ids ? Object.keys(list.ids).length.toLocaleString() + ' items' +
           (state && state.state !== 'complete' ? ' · ' + state.state : '') :
@@ -999,26 +1089,37 @@
         color.setAttribute('aria-label', list.name + ' color');
         var defaultColor = ({ DarkGoldenRod: '#b8860b', Green: '#008000', DarkGreen: '#006400',
           DarkMagenta: '#8b008b', DarkCyan: '#008b8b' })[list.color] || '#008b8b';
-        color.onchange = function () { item.color = color.value; savePreferences(settings); };
+        function swatch() {
+          var base = paletteColor(list.color, settings.palette);
+          return /^#[0-9a-f]{6}$/i.test(base) ? base : defaultColor;
+        }
+        color.oninput = color.onchange = function () {
+          var value = !saved.lists[list.id]?.color && color.value === swatch() ? undefined : color.value;
+          edit(list.id, 'color', value);
+        };
         var rank = document.createElement('input');
         rank.type = 'number';
         rank.min = '1';
         rank.setAttribute('aria-label', list.name + ' priority (lower first)');
-        rank.onchange = function () { item.rank = rank.value === '' ? null : rank.valueAsNumber; savePreferences(settings); };
+        rank.oninput = rank.onchange = function () {
+          var value = rank.value === '' ? null : rank.valueAsNumber;
+          if (saved.lists[list.id]?.rank == null && value === index + 1) value = null;
+          edit(list.id, 'rank', value, null);
+        };
         function toggle(title, key) {
           var box = document.createElement('input');
           box.type = 'checkbox';
           box.className = 'mme-switch';
           box.setAttribute('role', 'switch');
           box.setAttribute('aria-label', list.name + ' ' + title);
-          box.onchange = function () { item[key] = box.checked; savePreferences(settings); };
+          box.onchange = function () { edit(list.id, key, box.checked, key === 'badge'); };
           return box;
         }
         var nameSwitch = toggle('Color name', 'colorName');
         var badgeSwitch = toggle('Show badge', 'badge');
         function syncRow() {
-          item = settings.lists[list.id] || (settings.lists[list.id] = {});
-          color.value = item.color || defaultColor;
+          var item = settings.lists[list.id] || (settings.lists[list.id] = {});
+          color.value = item.color || swatch();
           rank.value = item.rank == null ? index + 1 : item.rank;
           nameSwitch.checked = item.colorName === true;
           badgeSwitch.checked = item.badge !== false;
@@ -1035,11 +1136,13 @@
         table.appendChild(row);
       });
       syncControls = function (next) {
-        settings = validSettings(next);
+        saved = validSettings(next);
+        settings = withEdits(saved);
         palette.value = settings.palette;
-        ratingSwitch.checked = settings.showMyRating;
         syncRows.forEach(function (update) { update(); });
+        updatePreview();
       };
+      updatePreview();
     }
 
     var all = button(actions, 'Refresh all', function () { run(false); });
@@ -1112,7 +1215,7 @@
           saveStored(userId, page.userName, stored.myLists, orderIndexes(stored.myLists), {});
           renderedStored = stored;
         }
-        savePreferences(backup.settings);
+        savePreferences(backup.settings, true);
         render();
         show('Backup imported.');
       } catch (error) { show('Import failed. ' + error.message); }
@@ -1122,7 +1225,7 @@
     button(menu, "What's this?", function () {
       window.open(HELP_URL, '_blank', 'noopener,noreferrer');
     });
-    body.append(header, controls, table, status, file);
+    body.append(header, controls, previewBox, table, status, file);
     bar.append(disclosure, body);
     bar.addEventListener('focusout', function (event) {
       if (more.open && event.relatedTarget && !more.contains(event.relatedTarget)) more.open = false;
@@ -1442,17 +1545,13 @@
           if (!Object.prototype.hasOwnProperty.call(list.ids, code)) return;
           var entry = list.ids[code] || {};
           var text = list.name;
-          var badgeLabel = item.badgeLabel;
           if (list.id === RATINGS && entry.m) {
             text += ': ' + entry.m;
             if (entry.i) text += ' (IMDb: ' + entry.i + ')';
-            if (settings.showMyRating === true && Number.isInteger(entry.m) && entry.m >= 1 && entry.m <= 10) {
-              badgeLabel += ' ' + entry.m + '/10';
-            }
           }
           if (entry.i && !rec.imdb) rec.imdb = entry.i;
           if (item.colorName && !rec.color) rec.color = item.color;
-          rec.lines.push({ name: list.name, text: text, badgeLabel: badgeLabel,
+          rec.lines.push({ name: list.name, text: text, badgeLabel: item.badgeLabel,
             color: item.color, showBadge: item.showBadge });
         });
         var result = rec.lines.length ? rec : undefined;
@@ -1475,11 +1574,22 @@
   var ownBadges = new WeakSet();
   var waitingForText = new Set();
 
+  function darkPalette(scheme) {
+    return scheme === 'dark' || (scheme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+
   function paletteColor(color, scheme) {
-    var dark = scheme === 'dark' || (scheme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
     var darkColors = { DarkGoldenRod: '#ffd666', Green: '#8ee49b', DarkGreen: '#9de693',
       DarkMagenta: '#f4a3f4', DarkCyan: '#75dce5' };
-    return dark ? darkColors[color] || color : color;
+    return darkPalette(scheme) ? darkColors[color] || color : color;
+  }
+
+  function makeBadge(line, className) {
+    var chip = document.createElement('span');
+    chip.className = className;
+    chip.textContent = line.badgeLabel;
+    chip.style.setProperty('color', line.color, 'important');
+    return chip;
   }
 
   function clearPaint(el) {
@@ -1545,11 +1655,8 @@
     }
     if (el.textContent.trim()) {
       record.badges = record.rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
-        var chip = document.createElement('span');
+        var chip = makeBadge(line, 'imdb-mme-badge');
         ownBadges.add(chip);
-        chip.className = 'imdb-mme-badge';
-        chip.textContent = line.badgeLabel;
-        chip.style.setProperty('color', line.color, 'important');
         el.appendChild(chip);
         return chip;
       });
@@ -1702,7 +1809,7 @@
     initialized = true;
     var style = document.createElement('style');
     style.textContent = '.imdb-mme-colored, h1.imdb-mme-colored > span:not(.imdb-mme-badge) {color:var(--imdb-mme-color)!important;font-weight:700!important}' +
-      '.imdb-mme-badge{display:inline-block;margin-inline-start:.45em;padding:0 .35em;border:1px solid;border-radius:.3em;font-size:.7em}';
+      '.imdb-mme-badge{' + BADGE_CSS + '}';
     document.head.appendChild(style);
     document.addEventListener('mouseover', function (event) {
       var el = event.target.closest && event.target.closest('.imdb-mme-mark');
@@ -1738,7 +1845,7 @@
         startHighlight(stored, next);
         return;
       }
-      // Color and rating text changes keep the existing nodes, hover state and observer.
+      // For color changes keep the existing nodes, hover state and observer.
       maps = updated;
       painted.forEach(function (record, el) {
         var prior = record.rec;
@@ -1749,7 +1856,6 @@
           rec.lines.forEach(function (line, index) {
             if (!line.showBadge) return;
             var chip = record.badges[badgeIndex++];
-            if (line.badgeLabel !== prior.lines[index].badgeLabel) chip.textContent = line.badgeLabel;
             if (line.color !== prior.lines[index].color) chip.style.setProperty('color', line.color, 'important');
           });
         }
@@ -1808,6 +1914,7 @@
       var needsFlush = false;
       changes.forEach(function (change) {
         var target = change.target;
+        if (target.id === 'imdb-mme-preview') return;
         var removed = change.removedNodes;
         // Ignore our own writes, but notice when IMDb removes a live badge.
         if (change.addedNodes.length === 1 && !removed.length && ownBadges.has(change.addedNodes[0])) return;
