@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.18
+// @version       1.79.19
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -755,15 +755,16 @@
   }
 
   var BADGE_SIZES = { small: '.56em', medium: '.7em', large: '.875em' };
-  var BADGE_CSS = 'display:inline-block;margin-inline-start:.45em;padding:0 .35em;border:1px solid;border-radius:.3em;font-size:var(--imdb-mme-badge-size,.7em)';
+  var BADGE_CSS = 'display:inline-block;margin-inline:var(--imdb-mme-badge-gap,.45em 0);padding:0 .35em;border:1px solid;border-radius:.3em;font-size:var(--imdb-mme-badge-size,.7em)';
 
   function badgeSize(value) {
     return value === 'small' || value === 'large' ? value : 'medium';
   }
 
-  // The preview overrides the saved document size while the user is editing.
-  function applyBadgeSize(scope, settings) {
+  // Preview styles stay local until the user saves.
+  function applyBadgeStyle(scope, settings) {
     scope.style.setProperty('--imdb-mme-badge-size', BADGE_SIZES[badgeSize(settings.badgeSize)]);
+    scope.style.setProperty('--imdb-mme-badge-gap', settings.badgePosition === 'before' ? '0 .45em' : '.45em 0');
   }
 
   function installPanelStyle() {
@@ -949,7 +950,8 @@
     }
 
     function validSettings(input) {
-      var clean = { palette: 'auto', badgeSize: badgeSize(input?.badgeSize), lists: {} };
+      var clean = { palette: 'auto', badgeSize: badgeSize(input?.badgeSize),
+        badgePosition: input?.badgePosition === 'before' ? 'before' : 'after', lists: {} };
       if (input && ['auto', 'light', 'dark'].includes(input.palette)) clean.palette = input.palette;
       Object.entries(input && input.lists || {}).forEach(function (pair) {
         var id = pair[0], item = pair[1];
@@ -1014,7 +1016,7 @@
         save.disabled = discard.disabled = !edits.size;
         var message = edits.size ? 'Unsaved changes' : '';
         if (saveState.textContent !== message) saveState.textContent = message;
-        applyBadgeSize(preview, settings);
+        applyBadgeStyle(preview, settings);
         if (sizeOnly) return;
         var maps = buildIndex(sample, settings);
         function example(type, label) {
@@ -1027,9 +1029,12 @@
             name.style.color = rec.color;
             name.style.fontWeight = '700';
           }
-          rec?.lines.forEach(function (item) {
-            if (item.showBadge) line.appendChild(makeBadge(item, 'mme-sample-badge'));
-          });
+          if (rec) {
+            var badges = rec.lines.filter(function (item) { return item.showBadge; }).map(function (item) {
+              return makeBadge(item, 'mme-sample-badge');
+            });
+            placeBadges(line, badges, settings.badgePosition === 'before');
+          }
           return line;
         }
         var examples = [example(TITLES, 'Example title')];
@@ -1055,15 +1060,16 @@
         var label = document.createElement('label');
         var select = document.createElement('select');
         select.setAttribute('aria-label', title);
-        values.forEach(function (value) { select.add(new Option(value, value.toLowerCase())); });
+        Object.entries(values).forEach(function (pair) { select.add(new Option(pair[1], pair[0])); });
         select.value = settings[key];
         select.onchange = function () { edit('', key, select.value); };
         label.append(title, select);
         appearance.appendChild(label);
         return select;
       }
-      var palette = appearanceSelect('Color scheme', 'palette', ['auto', 'light', 'dark']);
-      var sizeSelect = appearanceSelect('Badge size', 'badgeSize', ['Small', 'Medium', 'Large']);
+      var palette = appearanceSelect('Color scheme', 'palette', { auto: 'auto', light: 'light', dark: 'dark' });
+      var sizeSelect = appearanceSelect('Badge size', 'badgeSize', { small: 'Small', medium: 'Medium', large: 'Large' });
+      var positionSelect = appearanceSelect('Badge position', 'badgePosition', { after: 'After name', before: 'Before name' });
       var last = Number(localStorage.getItem(storageKey(userId) + '-refreshed'));
       var date = document.createElement('p');
       date.textContent = 'Last full refresh: ' + (last ? new Date(last).toLocaleString() : 'Never');
@@ -1162,6 +1168,7 @@
         settings = withEdits(saved);
         palette.value = settings.palette;
         sizeSelect.value = settings.badgeSize;
+        positionSelect.value = settings.badgePosition;
         syncRows.forEach(function (update) { update(); });
         updatePreview();
       };
@@ -1615,6 +1622,22 @@
     return chip;
   }
 
+  // Work inward from the chosen edge so missing badges can be restored in
+  // priority order without replacing the site's text, links or nested spans.
+  function placeBadges(el, badges, before) {
+    var neighbor = null;
+    for (var i = 0; i < badges.length; i++) {
+      var chip = badges[before ? i : badges.length - 1 - i];
+      if (before) {
+        var next = neighbor ? neighbor.nextSibling : el.firstChild;
+        if (next !== chip) el.insertBefore(chip, next);
+      } else if (chip.parentNode !== el || chip.nextSibling !== neighbor) {
+        el.insertBefore(chip, neighbor);
+      }
+      neighbor = chip;
+    }
+  }
+
   function clearPaint(el) {
     var record = painted.get(el);
     if (!record) return;
@@ -1629,11 +1652,11 @@
     painted.delete(el);
   }
 
-  function paint(el, rec) {
+  function paint(el, rec, before) {
     var prior = painted.get(el);
     // A visible badge may outlive the cached result that created it.
     if (prior && prior.rec.type === rec.type && prior.rec.code === rec.code) {
-      ensureBadges(el, prior);
+      ensureBadges(el, prior, before);
       return;
     }
     clearPaint(el);
@@ -1649,14 +1672,17 @@
       el.tabIndex = 0;
       record.tab = true;
     }
-    ensureBadges(el, record);
+    ensureBadges(el, record, before);
   }
 
-  function ensureBadges(el, record) {
+  function ensureBadges(el, record, before) {
     var badges = record.badges;
     if (badges) {
       if (waitingForText.size) waitingForText.delete(el);
-      if (badges.every(function (chip) { return chip.parentNode === el; })) return;
+      if (badges.every(function (chip) { return chip.parentNode === el; })) {
+        placeBadges(el, badges, before);
+        return;
+      }
       // Replacing innerHTML can leave copies of the original badges.
       for (var i = el.children.length - 1; i >= 0; i--) {
         var child = el.children[i];
@@ -1670,20 +1696,15 @@
         if (el.tagName === 'A') waitingForText.add(el);
         return;
       }
-      // Reattach only missing badges, preserving their colors and priority.
-      for (var j = badges.length - 1; j >= 0; j--) {
-        if (badges[j].parentNode !== el) el.insertBefore(badges[j], badges[j + 1] || null);
-      }
-      return;
-    }
-    if (el.textContent.trim()) {
-      record.badges = record.rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
+    } else {
+      if (!el.textContent.trim()) return;
+      badges = record.badges = record.rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
         var chip = makeBadge(line, 'imdb-mme-badge');
         ownBadges.add(chip);
-        el.appendChild(chip);
         return chip;
       });
     }
+    placeBadges(el, badges, before);
   }
 
   var activeTip;
@@ -1860,15 +1881,23 @@
     painted.forEach(function (_, el) { clearPaint(el); });
     if (!stored) return;
     initializeHighlight();
-    applyBadgeSize(document.documentElement, settings);
+    applyBadgeStyle(document.documentElement, settings);
+    var before = settings.badgePosition === 'before';
     var maps = buildIndex(stored, settings);
     syncHighlights = function (next) {
-      applyBadgeSize(document.documentElement, next);
-      // A size-only change is inherited by all badges without re-indexing links.
+      applyBadgeStyle(document.documentElement, next);
+      var moved = before !== (next.badgePosition === 'before');
+      before = next.badgePosition === 'before';
       var previous = settings;
       settings = next;
-      if (previous.badgeSize !== next.badgeSize && (previous.palette || 'auto') === (next.palette || 'auto') &&
-          JSON.stringify(previous.lists || {}) === JSON.stringify(next.lists || {})) return;
+      // Size and position changes reuse the existing index and badge nodes.
+      if ((moved || previous.badgeSize !== next.badgeSize) && (previous.palette || 'auto') === (next.palette || 'auto') &&
+          JSON.stringify(previous.lists || {}) === JSON.stringify(next.lists || {})) {
+        if (moved) painted.forEach(function (record, el) {
+          if (record.badges?.length && el.isConnected) ensureBadges(el, record, before);
+        });
+        return;
+      }
       var updated = buildIndex(stored, next);
       if (updated.layout !== maps.layout) {
         // List order or visibility changed, so links may need different badges.
@@ -1890,6 +1919,7 @@
           });
         }
         record.rec = rec;
+        if (moved && record.badges?.length) ensureBadges(el, record, before);
       });
     };
     var heading;
@@ -1904,7 +1934,7 @@
     }
     function anchor(el) {
       var rec = el.origin === location.origin && getRecord(el.pathname);
-      if (rec) paint(el, rec);
+      if (rec) paint(el, rec, before);
       else clearPaint(el);
     }
     function scan(root) {
@@ -1936,7 +1966,7 @@
       if (heading !== next) clearPaint(heading);
       heading = next;
       var rec = getRecord(location.pathname);
-      if (heading && rec) paint(heading, rec);
+      if (heading && rec) paint(heading, rec, before);
       else clearPaint(heading);
     }
     pending.add(document.body);
