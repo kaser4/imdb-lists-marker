@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.12
+// @version       1.79.13
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -38,7 +38,7 @@
 
   var TITLE_PATH = /^\/title\/tt0*(\d+)\/?$/;
   var NAME_PATH = /^\/name\/nm0*(\d+)\/?$/;
-  var LISTS_PATH = /^\/user\/[^/]+\/lists\/?$/;
+  var LISTS_PATH = /^\/user\/(ur\d+)\/lists\/?$/;
 
   var customColors = {
     'Your Watchlist': 'DarkGoldenRod',
@@ -120,13 +120,16 @@
     var next = document.getElementById('__NEXT_DATA__');
     if (!next) return null;
     var data = JSON.parse(next.textContent);
-    var page = data && data.props && data.props.pageProps;
+    return listsPageInfo(data && data.props && data.props.pageProps);
+  }
+
+  function listsPageInfo(page) {
     if (!page) return null;
     var main = page.mainColumnData || {};
     var profile = main.userProfile || {};
     var name = profile.username && profile.username.text;
     return {
-      isOwner: page.isListOwner === true,
+      isOwner: page.isLoggedIn === false ? false : page.isListOwner,
       userId: profile.userId || '',
       userName: name || ''
     };
@@ -174,8 +177,8 @@
   var refreshController = null;
 
   async function request(url, options, read) {
-    var refresh = refreshController;
-    var signal = refresh && refresh.signal;
+    var refresh = options.signal ? null : refreshController;
+    var signal = options.signal || (refresh && refresh.signal);
     for (var attempt = 0; ; attempt++) {
       if (signal && signal.aborted) throw signal.reason;
       var controller = new AbortController();
@@ -365,8 +368,8 @@
     return url.pathname + url.search;
   }
 
-  function fetchHtml(path) {
-    return request(location.origin + path, { credentials: 'same-origin' }, async function (res) {
+  function fetchHtml(path, signal) {
+    return request(location.origin + path, { credentials: 'same-origin', signal: signal }, async function (res) {
       var url = new URL(res.url);
       if (url.origin !== location.origin || url.pathname.includes('/registration/signin')) {
         var error = new Error('Sign in required');
@@ -383,14 +386,14 @@
     return script && JSON.parse(script.textContent).props.pageProps;
   }
 
-  async function verifyOwner(userId) {
+  async function verifyOwner(userId, signal) {
     if (!/^ur\d+$/.test(userId)) throw new Error('Invalid account');
-    var loaded = await fetchHtml('/user/' + userId + '/lists/');
-    var page = pageProps(loaded.html);
-    var profile = page && page.mainColumnData && page.mainColumnData.userProfile;
-    if (!page || page.isListOwner !== true || !profile || profile.userId !== userId) {
+    var loaded = await fetchHtml('/user/' + userId + '/lists/', signal);
+    var page = listsPageInfo(pageProps(loaded.html));
+    if (!page || page.isOwner !== true || page.userId !== userId) {
       throw new Error('Open your own IMDb lists page to connect this account.');
     }
+    return page;
   }
 
   function readListPayload(path) {
@@ -552,7 +555,7 @@
     });
   }
 
-  function listsFromDocument(doc) {
+  function listsFromDocument(doc, userId) {
     var found = [];
     var seen = {};
     var hasNext = false;
@@ -561,6 +564,8 @@
     if (script) {
       try {
         var page = JSON.parse(script.textContent).props.pageProps;
+        // Client-side navigation can leave another profile's initial data in the DOM.
+        if (userId && (page.isListOwner !== true || page.mainColumnData?.userProfile?.userId !== userId)) page = {};
         var main = page.mainColumnData || {};
         var search = main.userListSearch || page.userListSearch;
         absorbListSearch(found, seen, search);
@@ -679,10 +684,10 @@
 
   async function fetchCustomLists(userId) {
     var live = null;
-    if (LISTS_PATH.test(location.pathname)) {
+    if (LISTS_PATH.exec(location.pathname)?.[1] === userId) {
       try { live = readListsPage(); } catch (error) {}
     }
-    var visible = live && live.isOwner && live.userId === userId ? listsFromDocument(document).lists : [];
+    var visible = live && live.isOwner === true && live.userId === userId ? listsFromDocument(document).lists : [];
     var parts = await Promise.all([
       collectListsFromSite(userId).catch(function () { return { lists: [], complete: false }; }),
       fetchCustomListsGraphql(userId).then(function (lists) {
@@ -719,7 +724,9 @@
   }
 
   function installPanelStyle() {
+    if (document.getElementById('imdb-mme-panel-style')) return;
     var style = document.createElement('style');
+    style.id = 'imdb-mme-panel-style';
     style.textContent = [
       '#imdb-mme-bar{--mme-gold:#edc34f;--mme-line:#3d3f43;--mme-muted:#bbbfc5;color:#f5f5f6;color-scheme:dark;',
       'box-sizing:border-box;background:#191a1c;border:1px solid #51545a;border-radius:8px;',
@@ -788,11 +795,8 @@
     catch (error) { return {}; }
   }
 
-  function installListsPage(page) {
-    var heading = document.querySelector('h1');
-    if (!heading || document.getElementById('imdb-mme-bar')) return;
+  function installListsPage(page, heading) {
     var userId = page.userId;
-    currentUser = userId;
     var bar = document.createElement('details');
     bar.id = 'imdb-mme-bar';
     installPanelStyle();
@@ -852,7 +856,7 @@
       finally {
         setBusy(false);
         rehighlight(userId);
-        render();
+        if (bar.isConnected) render();
       }
     }
 
@@ -1080,27 +1084,26 @@
 
     var scanTimer;
     function renderVisibleLists() {
-      if (!bar.open) return;
-      var next = listsFromDocument(document).lists;
+      if (!bar.open || !bar.isConnected) return;
+      var next = listsFromDocument(document, userId).lists;
       if (JSON.stringify(next) === JSON.stringify(visibleLists)) return;
       visibleLists = next;
       render();
     }
 
     bar.addEventListener('toggle', function () {
-      if (bar.open) renderVisibleLists();
-      else {
+      if (bar.open && bar.isConnected) {
+        renderVisibleLists();
+        observer.observe(document.body, {
+          childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['href']
+        });
+      } else {
         more.open = false;
         clearTimeout(scanTimer);
+        observer.disconnect();
       }
     });
     var observer = new MutationObserver(function (changes) {
-      if (!bar.isConnected || location.pathname.replace(/\/$/, '') !== '/user/' + userId + '/lists') {
-        clearTimeout(scanTimer);
-        syncControls = null;
-        observer.disconnect();
-        return;
-      }
       if (!bar.open) return;
       var selector = 'a[href*="/list/ls"]';
       function hasListLink(node) {
@@ -1118,9 +1121,15 @@
       clearTimeout(scanTimer);
       scanTimer = setTimeout(renderVisibleLists, 150);
     });
-    observer.observe(document.querySelector('main') || document.body, {
-      childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['href']
-    });
+    return {
+      bar: bar,
+      dispose: function () {
+        clearTimeout(scanTimer);
+        observer.disconnect();
+        syncControls = null;
+        bar.remove();
+      }
+    };
   }
 
   async function refreshData(page, show, resume, only) {
@@ -1797,26 +1806,136 @@
     if (event.persisted) syncAppearance();
   });
 
-  var onListsPage = LISTS_PATH.test(location.pathname);
-  if (onListsPage) {
-    try {
-      var listsPage = readListsPage();
-      if (listsPage && listsPage.isOwner && listsPage.userId) installListsPage(listsPage);
-    } catch (err) {
-      console.error('IMDb Lists Marker', err);
+  // Only watch for a delayed or replaced heading while visiting a lists page.
+  var listsView, startupCheck;
+  var previousListsData = new WeakSet();
+  function watchListsPage(userId, initial) {
+    var dataNode = null, page, panel, heading, lookup;
+    var frame = null;
+
+    function removePanel() {
+      if (panel) panel.dispose();
+      panel = heading = null;
     }
+
+    function placePanel() {
+      if (!page) return;
+      if (!heading || !heading.isConnected) heading = document.querySelector('h1');
+      if (!heading) {
+        if (panel) panel.bar.remove();
+        return;
+      }
+      if (!panel) {
+        if (!document.getElementById('imdb-mme-bar')) panel = installListsPage(page, heading);
+      } else if (heading.nextElementSibling !== panel.bar) {
+        // A copied subtree contains the markup but none of the panel's listeners.
+        if (heading.nextElementSibling?.id === panel.bar.id) heading.nextElementSibling.remove();
+        heading.insertAdjacentElement('afterend', panel.bar);
+      }
+    }
+
+    function connect(owner) {
+      page = owner;
+      if (currentUser !== userId) {
+        currentUser = userId;
+        rehighlight(userId);
+      }
+      placePanel();
+    }
+
+    function checkPage() {
+      if (lookup) lookup.abort();
+      dataNode = document.getElementById('__NEXT_DATA__')?.firstChild;
+      textObserver.disconnect();
+      if (dataNode) textObserver.observe(dataNode, { characterData: true });
+      var live;
+      try { live = readListsPage(); } catch (error) {}
+      var matches = live && live.userId === userId;
+      if (matches && live.isOwner === true && !previousListsData.has(dataNode)) {
+        connect(live);
+        return;
+      }
+      removePanel();
+      page = null;
+      if ((matches && live.isOwner === false) || !isLoggedIn()) return;
+
+      // Next.js can keep the original page's JSON after a client-side transition.
+      // Check ownership once for this visit, without starting a list refresh.
+      lookup = new AbortController();
+      var signal = lookup.signal;
+      // A startup request can be shared only until a profile has been connected.
+      var pending = !currentUser && userId === activeUser && startupCheck;
+      var check = pending || verifyOwner(userId, signal);
+      check.then(function (owner) {
+        if (!signal.aborted) connect(owner);
+      }).catch(function () {});
+    }
+
+    function schedule() {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(function () {
+        frame = null;
+        if (dataNode !== document.getElementById('__NEXT_DATA__')?.firstChild) checkPage();
+        else placePanel();
+      });
+    }
+    function dataChanged() {
+      if (lookup) lookup.abort();
+      dataNode = null;
+      schedule();
+    }
+    var textObserver = new MutationObserver(dataChanged);
+    var observer = new MutationObserver(function () {
+      if (dataNode !== document.getElementById('__NEXT_DATA__')?.firstChild) dataChanged();
+      else if (page && (!heading?.isConnected || heading.nextElementSibling !== panel?.bar)) schedule();
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    if (initial) checkPage();
+    else schedule();
+    return {
+      userId: userId,
+      dispose: function () {
+        // A restored URL can still have the old owner's bootstrap data.
+        if (dataNode) previousListsData.add(dataNode);
+        observer.disconnect();
+        textObserver.disconnect();
+        if (frame !== null) cancelAnimationFrame(frame);
+        if (lookup) lookup.abort();
+        removePanel();
+      }
+    };
   }
 
-  if (currentUser) {
-    rehighlight(currentUser);
-    return;
+  function followListsPage(initial) {
+    var userId = LISTS_PATH.exec(location.pathname)?.[1];
+    if (userId === listsView?.userId) return;
+    if (listsView) listsView.dispose();
+    listsView = userId ? watchListsPage(userId, initial === true) : null;
   }
+
+  if (window.navigation) {
+    window.navigation.addEventListener('currententrychange', followListsPage);
+  } else {
+    ['pushState', 'replaceState'].forEach(function (method) {
+      var original = history[method];
+      history[method] = function () {
+        var result = original.apply(this, arguments);
+        followListsPage();
+        return result;
+      };
+    });
+  }
+  window.addEventListener('popstate', followListsPage);
+  window.addEventListener('pageshow', followListsPage);
+  followListsPage(true);
+  if (currentUser) return;
   if (!isLoggedIn()) return;
   var activeUser = localStorage.getItem('myMovies-active-user');
-  if (!activeUser) return;
+  if (!activeUser || activeUser === listsView?.userId) return;
   // Check only for the key here. Read the latest list data once, after verification.
   if (!Object.prototype.hasOwnProperty.call(localStorage, storageKey(activeUser))) return;
-  verifyOwner(activeUser).then(function () {
-    rehighlight(activeUser);
-  }).catch(function () {});
+  startupCheck = verifyOwner(activeUser);
+  startupCheck.then(function () {
+    if (!currentUser) rehighlight(activeUser);
+  }).catch(function () {}).finally(function () { startupCheck = null; });
 })();
