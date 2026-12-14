@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.15
+// @version       1.79.16
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -775,6 +775,7 @@
       '#imdb-mme-bar .mme-title{font-size:21px;font-weight:750;margin:0;line-height:1.2}',
       '#imdb-mme-bar .mme-controls{padding:10px 0;color:var(--mme-muted)}',
       '#imdb-mme-bar .mme-controls p{margin:0}#imdb-mme-bar .mme-controls select{margin-inline-start:8px}',
+      '#imdb-mme-bar .mme-rating-option{display:inline-flex;align-items:center;gap:8px;cursor:pointer}',
       '#imdb-mme-bar button,#imdb-mme-bar summary,#imdb-mme-bar select,#imdb-mme-bar input[type=number]{',
       'font:inherit;color:#f5f5f6;background:#202124;border:1px solid #62656a;border-radius:6px;',
       'padding:5px 10px;min-height:31px}',
@@ -901,7 +902,7 @@
     }
 
     function validSettings(input) {
-      var clean = { palette: 'auto', lists: {} };
+      var clean = { palette: 'auto', showMyRating: input?.showMyRating === true, lists: {} };
       if (input && ['auto', 'light', 'dark'].includes(input.palette)) clean.palette = input.palette;
       Object.entries(input && input.lists || {}).forEach(function (pair) {
         var id = pair[0], item = pair[1];
@@ -916,10 +917,11 @@
       return clean;
     }
 
-    function savePreferences(settings) {
+    function savePreferences(settings, labelsOnly) {
       var clean = validSettings(settings);
       localStorage.setItem(storageKey(userId) + '-settings', JSON.stringify(clean));
-      startHighlight(renderedStored, clean);
+      if (labelsOnly && syncHighlights) syncHighlights(clean);
+      else startHighlight(renderedStored, clean);
     }
 
     function render() {
@@ -936,10 +938,23 @@
       palette.onchange = function () { settings.palette = palette.value; savePreferences(settings); };
       var paletteLabel = document.createElement('label');
       paletteLabel.append('Color scheme ', palette);
+      var ratingSwitch = document.createElement('input');
+      ratingSwitch.type = 'checkbox';
+      ratingSwitch.className = 'mme-switch';
+      ratingSwitch.setAttribute('role', 'switch');
+      ratingSwitch.checked = settings.showMyRating;
+      ratingSwitch.onchange = function () {
+        settings.showMyRating = ratingSwitch.checked;
+        savePreferences(settings, true);
+      };
+      var ratingLabel = document.createElement('label');
+      ratingLabel.className = 'mme-rating-option';
+      ratingLabel.title = 'Show your saved rating on the Rated badge, for example Rated 8/10.';
+      ratingLabel.append('Show my rating', ratingSwitch);
       var last = Number(localStorage.getItem(storageKey(userId) + '-refreshed'));
       var date = document.createElement('p');
       date.textContent = 'Last full refresh: ' + (last ? new Date(last).toLocaleString() : 'Never');
-      controls.append(date, paletteLabel);
+      controls.append(date, ratingLabel, paletteLabel);
       var headings = document.createElement('div');
       headings.className = 'mme-row mme-labels';
       ['List', 'Color', 'Priority', 'Color name', 'Show badge', ''].forEach(function (label, index) {
@@ -1022,6 +1037,7 @@
       syncControls = function (next) {
         settings = validSettings(next);
         palette.value = settings.palette;
+        ratingSwitch.checked = settings.showMyRating;
         syncRows.forEach(function (update) { update(); });
       };
     }
@@ -1426,13 +1442,17 @@
           if (!Object.prototype.hasOwnProperty.call(list.ids, code)) return;
           var entry = list.ids[code] || {};
           var text = list.name;
+          var badgeLabel = item.badgeLabel;
           if (list.id === RATINGS && entry.m) {
             text += ': ' + entry.m;
             if (entry.i) text += ' (IMDb: ' + entry.i + ')';
+            if (settings.showMyRating === true && Number.isInteger(entry.m) && entry.m >= 1 && entry.m <= 10) {
+              badgeLabel += ' ' + entry.m + '/10';
+            }
           }
           if (entry.i && !rec.imdb) rec.imdb = entry.i;
           if (item.colorName && !rec.color) rec.color = item.color;
-          rec.lines.push({ name: list.name, text: text, badgeLabel: item.badgeLabel,
+          rec.lines.push({ name: list.name, text: text, badgeLabel: badgeLabel,
             color: item.color, showBadge: item.showBadge });
         });
         var result = rec.lines.length ? rec : undefined;
@@ -1718,7 +1738,7 @@
         startHighlight(stored, next);
         return;
       }
-      // For color changes keep the existing nodes, hover state and observer.
+      // Color and rating text changes keep the existing nodes, hover state and observer.
       maps = updated;
       painted.forEach(function (record, el) {
         var prior = record.rec;
@@ -1729,6 +1749,7 @@
           rec.lines.forEach(function (line, index) {
             if (!line.showBadge) return;
             var chip = record.badges[badgeIndex++];
+            if (line.badgeLabel !== prior.lines[index].badgeLabel) chip.textContent = line.badgeLabel;
             if (line.color !== prior.lines[index].color) chip.style.setProperty('color', line.color, 'important');
           });
         }
