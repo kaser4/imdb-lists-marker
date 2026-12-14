@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79
+// @version       1.79.2
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.79';
+  var VERSION = '1.79.2';
   var HELP_URL = 'https://greasyfork.org/en/scripts/607596-imdb-lists-marker';
   var GQL = 'https://caching.graphql.imdb.com/';
   var PAGE_SIZE = 250;
@@ -37,7 +37,8 @@
 
   var TITLE_PATH = /^\/title\/tt0*(\d+)\/?$/;
   var NAME_PATH = /^\/name\/nm0*(\d+)\/?$/;
-  var LISTS_PATH = /^\/user\/[^/]+\/lists\/?$/;
+  var LISTS_PATH = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?user\/([^/]+)\/lists\/?$/i;
+  var LIST_HEADING = 'h1, [role="heading"][aria-level="1"]';
 
   var customColors = {
     'Your Watchlist': 'DarkGoldenRod',
@@ -118,9 +119,13 @@
     var main = page.mainColumnData || {};
     var profile = main.userProfile || {};
     var name = profile.username && profile.username.text;
+    var route = LISTS_PATH.exec(location.pathname);
+    var id = profile.userId || profile.id;
+    // A URL alone never establishes ownership.
+    if (!id && page.isListOwner === true && route && /^ur\d+$/.test(route[1])) id = route[1];
     return {
       isOwner: page.isListOwner === true,
-      userId: profile.userId || '',
+      userId: id || '',
       userName: name || ''
     };
   }
@@ -790,8 +795,7 @@
     catch (error) { return {}; }
   }
 
-  function installListsPage(page) {
-    var heading = document.querySelector('h1');
+  function installListsPage(page, heading) {
     if (!heading || document.getElementById('imdb-mme-bar')) return;
     var userId = page.userId;
     var bar = document.createElement('details');
@@ -1108,7 +1112,7 @@
       clearTimeout(scanTimer);
       scanTimer = setTimeout(renderVisibleLists, 150);
     });
-    return { bar: bar, userId: userId, remove: function () {
+    return { bar: bar, userId: userId, heading: heading, remove: function () {
       clearTimeout(scanTimer);
       observer.disconnect();
       bar.remove();
@@ -1343,7 +1347,7 @@
   function buildIndex(stored, settings) {
     var options = settings.lists || {};
     var lists = stored.myLists || [];
-    var order = stored.listOrder && stored.listOrder.length ? stored.listOrder : orderIndexes(lists);
+    var order = Array.isArray(stored.listOrder) && stored.listOrder.length ? stored.listOrder : orderIndexes(lists);
     var groups = { Titles: [], People: [] };
     order.map(function (index, position) {
       var list = lists[index];
@@ -1644,7 +1648,6 @@
       var next = document.querySelector('h1');
       if (heading !== next) clearPaint(heading);
       heading = next;
-      syncPanel();
       var rec = maps && heading && getRecord(location.pathname);
       if (rec) paint(heading, rec);
       else clearPaint(heading);
@@ -1696,7 +1699,9 @@
             (node.matches('a[href*="/user/ur"]') || (node.childElementCount && node.querySelector('a[href*="/user/ur"]'))))) {
           pageChanged();
         }
-        if (node.tagName === 'H1' || (!heading && node.childElementCount && node.querySelector('h1'))) {
+        if (node.tagName === 'H1' || (!heading && node.childElementCount && node.querySelector('h1')) ||
+            (!panel && LISTS_PATH.test(location.pathname) && (node.matches(LIST_HEADING) ||
+              (node.childElementCount && node.querySelector(LIST_HEADING))))) {
           headingDirty = true;
           if (LISTS_PATH.test(location.pathname)) pageDirty = true;
         }
@@ -1708,7 +1713,7 @@
         }
       }
     }
-    if ((heading && !heading.isConnected) || (panel && !panel.bar.isConnected)) {
+    if ((heading && !heading.isConnected) || (panel && (!panel.bar.isConnected || !panel.heading.isConnected))) {
       headingDirty = true;
       if (LISTS_PATH.test(location.pathname)) pageDirty = true;
     }
@@ -1729,8 +1734,10 @@
       } catch (error) {}
     }
     navigationMenu = document.getElementById('imdbHeader') || document.querySelector('[data-testid="navbar"],[data-testid="nav-user-menu"]');
-    var logged = /"isLoggedIn"\s*:\s*(true|false)/.exec(raw);
-    if ((page && page.isLoggedIn === false) || (logged && logged[1] === 'false')) return null;
+    // On Your Lists, use the page's own login and ownership fields. An unrelated
+    // widget may also contain "isLoggedIn":false earlier in the same JSON.
+    var logged = page && typeof page.isLoggedIn === 'boolean' ? page.isLoggedIn : undefined;
+    if (logged === false) return null;
     var candidates = new Set();
     function add(id) { if (/^ur\d+$/.test(id)) candidates.add(id); }
     if (owner && owner.isOwner) add(owner.userId);
@@ -1745,7 +1752,12 @@
       if (match && (/[?&]ref_=nv_usr_(?:prof|lst|rt|wl)(?:_|&|$)/.test(link.search) ||
           /^nav-link-your(?:Profile|Lists|Ratings|Watchlist)$/i.test(link.dataset.testid || ''))) add(match[1]);
     });
-    if (candidates.size > 1 || (!candidates.size && !logged)) return null;
+    if (candidates.size > 1) return null;
+    if (logged == null && !(owner && owner.isOwner && owner.userId)) {
+      var flag = /"isLoggedIn"\s*:\s*(true|false)/.exec(raw);
+      if (flag) logged = flag[1] === 'true';
+    }
+    if (logged === false || (!candidates.size && !logged)) return null;
     return { userId: candidates.values().next().value || '', owner: owner };
   }
 
@@ -1754,17 +1766,20 @@
   var verifiedUser = '';
 
   function syncPanel() {
-    var mine = currentUser && (location.pathname.replace(/\/$/, '') === '/user/' + currentUser + '/lists' ||
-      (/^\/user\/me\/lists\/?$/.test(location.pathname) && ownerInfo && ownerInfo.isOwner && ownerInfo.userId === currentUser));
-    if (panel && (!mine || panel.userId !== currentUser || !panel.bar.isConnected || !heading)) {
+    var route = LISTS_PATH.exec(location.pathname);
+    var confirmed = ownerInfo && ownerInfo.isOwner && ownerInfo.userId === currentUser;
+    var mine = currentUser && route && (route[1] === currentUser || (route[1] === 'me' && confirmed));
+    var anchor = mine && (document.querySelector('main h1') || document.querySelector('h1') ||
+      document.querySelector('[role="heading"][aria-level="1"]'));
+    if (panel && (!mine || panel.userId !== currentUser || !panel.bar.isConnected || panel.heading !== anchor)) {
       if (refreshController) refreshController.abort(new DOMException('Left the lists page', 'AbortError'));
       panel.remove();
       panel = null;
     }
-    if (mine && heading && !panel) {
-      var info = ownerInfo && ownerInfo.isOwner && ownerInfo.userId === currentUser ? ownerInfo :
+    if (anchor && !panel) {
+      var info = confirmed ? ownerInfo :
         { userId: currentUser, userName: (loadStored(currentUser) || {}).userName || '' };
-      panel = installListsPage(info);
+      panel = installListsPage(info, anchor);
     }
   }
 
@@ -1791,9 +1806,12 @@
         }).catch(function () {});
       }
     }
-    if (userId === currentUser) return;
-    if (refreshController) refreshController.abort(new DOMException('Account changed', 'AbortError'));
+    var changed = userId !== currentUser;
+    if (changed && refreshController) refreshController.abort(new DOMException('Account changed', 'AbortError'));
     currentUser = userId;
+    // Mount settings even with no saved lists and before starting the badge renderer.
+    syncPanel();
+    if (!changed) return;
     if (snapshot && snapshot.userId !== userId) snapshot = null;
     startHighlight(userId && loadStored(userId), userId && preferences(userId));
   }
@@ -1803,9 +1821,12 @@
   });
   window.addEventListener('popstate', pageChanged);
   window.addEventListener('pageshow', function (event) { if (event.persisted) pageChanged(); });
-  if (window.navigation) window.navigation.addEventListener('currententrychange', pageChanged);
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('currententrychange', pageChanged);
+  }
   new MutationObserver(observeChanges).observe(document.documentElement, {
     childList: true, subtree: true, attributes: true, attributeFilter: ['href']
   });
+  if (LISTS_PATH.test(location.pathname)) syncPage();
   schedule();
 })();
