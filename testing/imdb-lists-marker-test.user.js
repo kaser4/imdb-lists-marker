@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.17
+// @version       1.79.18
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -754,7 +754,17 @@
     return order;
   }
 
-  var BADGE_CSS = 'display:inline-block;margin-inline-start:.45em;padding:0 .35em;border:1px solid;border-radius:.3em;font-size:.7em';
+  var BADGE_SIZES = { small: '.56em', medium: '.7em', large: '.875em' };
+  var BADGE_CSS = 'display:inline-block;margin-inline-start:.45em;padding:0 .35em;border:1px solid;border-radius:.3em;font-size:var(--imdb-mme-badge-size,.7em)';
+
+  function badgeSize(value) {
+    return value === 'small' || value === 'large' ? value : 'medium';
+  }
+
+  // The preview overrides the saved document size while the user is editing.
+  function applyBadgeSize(scope, settings) {
+    scope.style.setProperty('--imdb-mme-badge-size', BADGE_SIZES[badgeSize(settings.badgeSize)]);
+  }
 
   function installPanelStyle() {
     if (document.getElementById('imdb-mme-panel-style')) return;
@@ -776,6 +786,8 @@
       '#imdb-mme-bar .mme-header{padding:2px 0 12px;border-bottom:1px solid var(--mme-line)}',
       '#imdb-mme-bar .mme-title{font-size:21px;font-weight:750;margin:0;line-height:1.2}',
       '#imdb-mme-bar .mme-controls{padding:10px 0;color:var(--mme-muted)}',
+      '#imdb-mme-bar .mme-appearance{display:flex;align-items:center;flex-wrap:wrap;gap:8px 18px}',
+      '#imdb-mme-bar .mme-appearance label{display:inline-flex;align-items:center}',
       '#imdb-mme-bar .mme-controls p{margin:0}#imdb-mme-bar .mme-controls select{margin-inline-start:8px}',
       '#imdb-mme-bar .mme-preview{margin:2px 0 12px;border:1px solid var(--mme-line);border-radius:6px;overflow:hidden}',
       '#imdb-mme-bar .mme-preview-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:#232427;padding:8px 12px}',
@@ -937,7 +949,7 @@
     }
 
     function validSettings(input) {
-      var clean = { palette: 'auto', lists: {} };
+      var clean = { palette: 'auto', badgeSize: badgeSize(input?.badgeSize), lists: {} };
       if (input && ['auto', 'light', 'dark'].includes(input.palette)) clean.palette = input.palette;
       Object.entries(input && input.lists || {}).forEach(function (pair) {
         var id = pair[0], item = pair[1];
@@ -998,7 +1010,12 @@
       }) };
       var hasPeople = rows.some(function (list) { return list.type === PEOPLE; });
 
-      function updatePreview() {
+      function updatePreview(sizeOnly) {
+        save.disabled = discard.disabled = !edits.size;
+        var message = edits.size ? 'Unsaved changes' : '';
+        if (saveState.textContent !== message) saveState.textContent = message;
+        applyBadgeSize(preview, settings);
+        if (sizeOnly) return;
         var maps = buildIndex(sample, settings);
         function example(type, label) {
           var line = document.createElement('div');
@@ -1019,9 +1036,6 @@
         if (hasPeople) examples.push(example(PEOPLE, 'Example person'));
         preview.classList.toggle('mme-dark', darkPalette(settings.palette));
         preview.replaceChildren(...examples);
-        save.disabled = discard.disabled = !edits.size;
-        var message = edits.size ? 'Unsaved changes' : '';
-        if (saveState.textContent !== message) saveState.textContent = message;
       }
 
       function edit(id, key, value, fallback) {
@@ -1031,21 +1045,29 @@
         else edits.set(field, { id: id, key: key, value: value });
         var target = id ? settings.lists[id] : settings;
         target[key] = value;
-        if (!id) syncRows.forEach(function (update) { update(); });
-        updatePreview();
+        if (key === 'palette') syncRows.forEach(function (update) { update(); });
+        updatePreview(key === 'badgeSize');
       }
 
-      var palette = document.createElement('select');
-      palette.setAttribute('aria-label', 'Color scheme');
-      ['auto', 'light', 'dark'].forEach(function (value) { palette.add(new Option(value, value)); });
-      palette.value = settings.palette;
-      palette.onchange = function () { edit('', 'palette', palette.value); };
-      var paletteLabel = document.createElement('label');
-      paletteLabel.append('Color scheme ', palette);
+      var appearance = document.createElement('div');
+      appearance.className = 'mme-appearance';
+      function appearanceSelect(title, key, values) {
+        var label = document.createElement('label');
+        var select = document.createElement('select');
+        select.setAttribute('aria-label', title);
+        values.forEach(function (value) { select.add(new Option(value, value.toLowerCase())); });
+        select.value = settings[key];
+        select.onchange = function () { edit('', key, select.value); };
+        label.append(title, select);
+        appearance.appendChild(label);
+        return select;
+      }
+      var palette = appearanceSelect('Color scheme', 'palette', ['auto', 'light', 'dark']);
+      var sizeSelect = appearanceSelect('Badge size', 'badgeSize', ['Small', 'Medium', 'Large']);
       var last = Number(localStorage.getItem(storageKey(userId) + '-refreshed'));
       var date = document.createElement('p');
       date.textContent = 'Last full refresh: ' + (last ? new Date(last).toLocaleString() : 'Never');
-      controls.append(date, paletteLabel);
+      controls.append(date, appearance);
       var headings = document.createElement('div');
       headings.className = 'mme-row mme-labels';
       ['List', 'Color', 'Priority', 'Color name', 'Show badge', ''].forEach(function (label, index) {
@@ -1139,6 +1161,7 @@
         saved = validSettings(next);
         settings = withEdits(saved);
         palette.value = settings.palette;
+        sizeSelect.value = settings.badgeSize;
         syncRows.forEach(function (update) { update(); });
         updatePreview();
       };
@@ -1837,8 +1860,15 @@
     painted.forEach(function (_, el) { clearPaint(el); });
     if (!stored) return;
     initializeHighlight();
+    applyBadgeSize(document.documentElement, settings);
     var maps = buildIndex(stored, settings);
     syncHighlights = function (next) {
+      applyBadgeSize(document.documentElement, next);
+      // A size-only change is inherited by all badges without re-indexing links.
+      var previous = settings;
+      settings = next;
+      if (previous.badgeSize !== next.badgeSize && (previous.palette || 'auto') === (next.palette || 'auto') &&
+          JSON.stringify(previous.lists || {}) === JSON.stringify(next.lists || {})) return;
       var updated = buildIndex(stored, next);
       if (updated.layout !== maps.layout) {
         // List order or visibility changed, so links may need different badges.
