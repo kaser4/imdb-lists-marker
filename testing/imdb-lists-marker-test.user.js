@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.9
+// @version       1.79.10
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -885,6 +885,7 @@
       controls.replaceChildren();
       table.replaceChildren();
       var settings = validSettings(preferences(userId));
+      var syncRows = [];
       var stored = loadStored(userId);
       renderedStored = stored;
       var palette = document.createElement('select');
@@ -914,7 +915,7 @@
       settingsLists(visibleLists, stored).forEach(function (list, index) {
         var row = document.createElement('div');
         row.className = 'mme-row';
-        var item = settings.lists[list.id] || (settings.lists[list.id] = {});
+        var item;
         var state = stored && stored.status && stored.status[list.id];
         var detail = list.ids ? Object.keys(list.ids).length.toLocaleString() + ' items' +
           (state && state.state !== 'complete' ? ' · ' + state.state : '') :
@@ -940,27 +941,35 @@
         var color = document.createElement('input');
         color.type = 'color';
         color.setAttribute('aria-label', list.name + ' color');
-        color.value = item.color || ({ DarkGoldenRod: '#b8860b', Green: '#008000', DarkGreen: '#006400',
+        var defaultColor = ({ DarkGoldenRod: '#b8860b', Green: '#008000', DarkGreen: '#006400',
           DarkMagenta: '#8b008b', DarkCyan: '#008b8b' })[list.color] || '#008b8b';
         color.onchange = function () { item.color = color.value; savePreferences(settings); };
         var rank = document.createElement('input');
         rank.type = 'number';
         rank.min = '1';
-        rank.value = item.rank == null ? index + 1 : item.rank;
         rank.setAttribute('aria-label', list.name + ' priority (lower first)');
         rank.onchange = function () { item.rank = rank.value === '' ? null : rank.valueAsNumber; savePreferences(settings); };
-        function toggle(title, key, checked) {
+        function toggle(title, key) {
           var box = document.createElement('input');
           box.type = 'checkbox';
           box.className = 'mme-switch';
           box.setAttribute('role', 'switch');
-          box.checked = checked;
           box.setAttribute('aria-label', list.name + ' ' + title);
           box.onchange = function () { item[key] = box.checked; savePreferences(settings); };
           return box;
         }
-        row.append(cell(color), cell(rank), cell(toggle('Color name', 'colorName', item.colorName === true)),
-          cell(toggle('Show badge', 'badge', item.badge !== false)));
+        var nameSwitch = toggle('Color name', 'colorName');
+        var badgeSwitch = toggle('Show badge', 'badge');
+        function syncRow() {
+          item = settings.lists[list.id] || (settings.lists[list.id] = {});
+          color.value = item.color || defaultColor;
+          rank.value = item.rank == null ? index + 1 : item.rank;
+          nameSwitch.checked = item.colorName === true;
+          badgeSwitch.checked = item.badge !== false;
+        }
+        syncRow();
+        syncRows.push(syncRow);
+        row.append(cell(color), cell(rank), cell(nameSwitch), cell(badgeSwitch));
         var refreshList = makeButton('Refresh list', 'Refresh only ' + list.name, function () {
           run(false, list);
         });
@@ -969,6 +978,11 @@
         row.appendChild(cell(refreshList));
         table.appendChild(row);
       });
+      syncControls = function (next) {
+        settings = validSettings(next);
+        palette.value = settings.palette;
+        syncRows.forEach(function (update) { update(); });
+      };
     }
 
     var all = button(actions, 'Refresh all', function () { run(false); });
@@ -1077,6 +1091,7 @@
     var observer = new MutationObserver(function (changes) {
       if (!bar.isConnected || location.pathname.replace(/\/$/, '') !== '/user/' + userId + '/lists') {
         clearTimeout(scanTimer);
+        syncControls = null;
         observer.disconnect();
         return;
       }
@@ -1331,6 +1346,7 @@
     var lists = stored.myLists || [];
     var order = stored.listOrder && stored.listOrder.length ? stored.listOrder : orderIndexes(lists);
     var groups = { Titles: [], People: [] };
+    var layout = [];
     order.map(function (index, position) {
       var list = lists[index];
       var rank = list && (options[list.id] || {}).rank;
@@ -1342,6 +1358,7 @@
       var colorName = display.colorName === true;
       var showBadge = display.badge !== false && !(display.badge == null && display.hidden === true);
       if (!colorName && !showBadge) return;
+      layout.push([list.id, colorName, showBadge]);
       groups[list.type].push({
         list: list, colorName: colorName, showBadge: showBadge,
         color: display.color || paletteColor(list.color || listColor(list.name, list.type), settings.palette),
@@ -1382,7 +1399,7 @@
       } };
     }
 
-    var maps = {};
+    var maps = { layout: JSON.stringify(layout) };
     maps[TITLES] = forType(TITLES);
     maps[PEOPLE] = forType(PEOPLE);
     return maps;
@@ -1548,8 +1565,18 @@
 
   var tipTarget;
   var stopHighlight;
+  var syncControls;
+  var syncHighlights;
   var initialized = false;
   var currentUser = '';
+
+  // The writing tab already updated itself. Other tabs only read display preferences.
+  function syncAppearance() {
+    if (!currentUser) return;
+    var settings = preferences(currentUser);
+    if (syncControls) syncControls(settings);
+    if (syncHighlights) syncHighlights(settings);
+  }
 
   function openTip(el, point) {
     if (tipTarget && tipTarget !== el) hideActiveTip();
@@ -1599,12 +1626,37 @@
     if (stopHighlight) {
       stopHighlight();
       stopHighlight = null;
+      syncHighlights = null;
     }
     hideActiveTip();
     painted.forEach(function (_, el) { clearPaint(el); });
     if (!stored) return;
     initializeHighlight();
     var maps = buildIndex(stored, settings);
+    syncHighlights = function (next) {
+      var updated = buildIndex(stored, next);
+      if (updated.layout !== maps.layout) {
+        // List order or visibility changed, so links may need different badges.
+        startHighlight(stored, next);
+        return;
+      }
+      // For color changes keep the existing nodes, hover state and observer.
+      maps = updated;
+      painted.forEach(function (record, el) {
+        var prior = record.rec;
+        var rec = maps[prior.type].get(prior.code);
+        if (rec.color !== prior.color) el.style.setProperty('--imdb-mme-color', rec.color);
+        if (record.badges && record.badges.length) {
+          var badgeIndex = 0;
+          rec.lines.forEach(function (line, index) {
+            if (!line.showBadge) return;
+            var chip = record.badges[badgeIndex++];
+            if (line.color !== prior.lines[index].color) chip.style.setProperty('color', line.color, 'important');
+          });
+        }
+        record.rec = rec;
+      });
+    };
     var heading;
     var pending = new Set();
     var checkDetached = false;
@@ -1685,6 +1737,14 @@
   }
 
 
+
+  window.addEventListener('storage', function (event) {
+    if (currentUser && event.storageArea === localStorage &&
+        event.key === storageKey(currentUser) + '-settings') syncAppearance();
+  });
+  window.addEventListener('pageshow', function (event) {
+    if (event.persisted) syncAppearance();
+  });
 
   var onListsPage = LISTS_PATH.test(location.pathname);
   if (onListsPage) {
