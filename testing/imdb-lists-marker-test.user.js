@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.6
+// @version       1.79.7
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -1557,6 +1557,7 @@
     var maps = buildIndex(stored, settings);
     var heading;
     var pending = new Set();
+    var checkDetached = false;
     var frame;
     function getRecord(path) {
       var title = TITLE_PATH.exec(path);
@@ -1570,19 +1571,30 @@
       else clearPaint(el);
     }
     function scan(root) {
+      if (!root.isConnected) return;
+      // If a container and its children arrived together, scan just the container.
+      if (pending.size > 1) {
+        for (var parent = root.parentElement; parent; parent = parent.parentElement) {
+          if (pending.has(parent)) return;
+        }
+      }
       if (root.tagName === 'A') anchor(root);
-      root.querySelectorAll('a[href]').forEach(anchor);
+      // Include marked links whose href was removed during the same batch.
+      if (root.childElementCount) root.querySelectorAll('a[href], a.imdb-mme-mark').forEach(anchor);
     }
     function flush() {
       frame = 0;
       if (observer !== highlightObserver) return;
-      painted.forEach(function (_, el) {
-        if (!el.isConnected) {
-          if (el === tipTarget) hideActiveTip();
-          clearPaint(el);
-        }
-      });
-      pending.forEach(function (root) { if (root.isConnected) scan(root); });
+      if (checkDetached) {
+        checkDetached = false;
+        painted.forEach(function (_, el) {
+          if (!el.isConnected) {
+            if (el === tipTarget) hideActiveTip();
+            clearPaint(el);
+          }
+        });
+      }
+      pending.forEach(scan);
       pending.clear();
       var next = document.querySelector('h1');
       if (heading !== next) clearPaint(heading);
@@ -1599,6 +1611,7 @@
         if (change.addedNodes.length + change.removedNodes.length === 1 &&
             ownBadges.has(change.addedNodes[0] || change.removedNodes[0])) return;
         needsFlush = true;
+        if (change.removedNodes.length) checkDetached = true;
         if (change.type === 'attributes') pending.add(change.target);
         change.addedNodes.forEach(function (node) { if (node.nodeType === 1) pending.add(node); });
       });
