@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.8
+// @version       1.79.9
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -28,6 +28,7 @@
   var PAGE_SIZE = 250;
   var MAX_PAGES = 260;
   var MAX_HTML_PAGES = 220;
+  var LOOKUP_BATCH_SIZE = 1024;
 
   var TITLES = 'Titles';
   var PEOPLE = 'People';
@@ -1349,10 +1350,14 @@
     });
 
     function forType(type) {
-      var memo = new Map();
+      // Retain at most two batches of lookups per type, independent of saved lists.
+      var recent = new Map();
+      var previous;
       return { get: function (code) {
-        if (memo.has(code)) return memo.get(code);
-        var rec = { color: '', lines: [], imdb: '' };
+        if (!groups[type].length) return;
+        if (recent.has(code)) return recent.get(code);
+        if (previous && previous.has(code)) return previous.get(code);
+        var rec = { type: type, code: code, color: '', lines: [], imdb: '' };
         groups[type].forEach(function (item) {
           var list = item.list;
           if (!Object.prototype.hasOwnProperty.call(list.ids, code)) return;
@@ -1368,7 +1373,11 @@
             color: item.color, showBadge: item.showBadge });
         });
         var result = rec.lines.length ? rec : undefined;
-        memo.set(code, result);
+        if (recent.size >= LOOKUP_BATCH_SIZE) {
+          previous = recent;
+          recent = new Map();
+        }
+        recent.set(code, result);
         return result;
       } };
     }
@@ -1404,7 +1413,8 @@
 
   function paint(el, rec) {
     var prior = painted.get(el);
-    if (prior && prior.rec === rec) return;
+    // A visible badge may outlive the cached result that created it.
+    if (prior && prior.rec.type === rec.type && prior.rec.code === rec.code) return;
     clearPaint(el);
     var record = { rec: rec, color: el.style.getPropertyValue('--imdb-mme-color'),
       priority: el.style.getPropertyPriority('--imdb-mme-color') };
@@ -1537,7 +1547,7 @@
   }
 
   var tipTarget;
-  var highlightObserver;
+  var stopHighlight;
   var initialized = false;
   var currentUser = '';
 
@@ -1586,7 +1596,10 @@
   }
 
   function startHighlight(stored, settings) {
-    if (highlightObserver) highlightObserver.disconnect();
+    if (stopHighlight) {
+      stopHighlight();
+      stopHighlight = null;
+    }
     hideActiveTip();
     painted.forEach(function (_, el) { clearPaint(el); });
     if (!stored) return;
@@ -1595,7 +1608,7 @@
     var heading;
     var pending = new Set();
     var checkDetached = false;
-    var frame;
+    var frame = null;
     function getRecord(path) {
       var title = TITLE_PATH.exec(path);
       var person = !title && NAME_PATH.exec(path);
@@ -1619,9 +1632,11 @@
       // Include marked links whose href was removed during the same batch.
       if (root.childElementCount) root.querySelectorAll('a[href], a.imdb-mme-mark').forEach(anchor);
     }
+    function scheduleFlush() {
+      if (frame === null) frame = requestAnimationFrame(flush);
+    }
     function flush() {
-      frame = 0;
-      if (observer !== highlightObserver) return;
+      frame = null;
       if (checkDetached) {
         checkDetached = false;
         painted.forEach(function (_, el) {
@@ -1649,12 +1664,18 @@
         if (change.type === 'attributes') pending.add(change.target);
         change.addedNodes.forEach(function (node) { if (node.nodeType === 1) pending.add(node); });
       });
-      if (needsFlush && !frame) frame = requestAnimationFrame(flush);
+      if (needsFlush) scheduleFlush();
     });
-    highlightObserver = observer;
+    // Release the old callbacks, pending nodes and index before replacing settings.
+    stopHighlight = function () {
+      observer.disconnect();
+      window.removeEventListener('popstate', scheduleFlush);
+      if (frame !== null) cancelAnimationFrame(frame);
+      pending.clear();
+    };
     flush();
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
-    window.addEventListener('popstate', function () { if (observer === highlightObserver) flush(); }, { once: true });
+    window.addEventListener('popstate', scheduleFlush);
   }
 
   function rehighlight(userId) {
