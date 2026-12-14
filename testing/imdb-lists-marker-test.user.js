@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.19
+// @version       1.79.20
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -159,8 +159,26 @@
     return 'myMovies-' + userId;
   }
 
-  function loadStored(userId) {
-    var raw = localStorage.getItem(storageKey(userId));
+  // Estimate the UTF-16 size of the stored key and value, not the site's quota.
+  function entryBytes(key, value) {
+    return value == null ? 0 : 2 * (key.length + value.length);
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1000) return bytes + ' B';
+    if (bytes < 1000000) return (bytes / 1000).toFixed(2) + ' KB';
+    return (bytes / 1000000).toFixed(2) + ' MB';
+  }
+
+  // Reuse the panel's existing reads. Keep only counts, never a second list copy.
+  function readLocal(key, sizes) {
+    var raw = localStorage.getItem(key);
+    if (sizes) sizes[key] = entryBytes(key, raw);
+    return raw;
+  }
+
+  function loadStored(userId, sizes) {
+    var raw = readLocal(storageKey(userId), sizes);
     if (!raw) return null;
     try {
       var parsed = JSON.parse(raw);
@@ -799,6 +817,9 @@
       '#imdb-mme-preview.mme-dark{color:#f5f5f6;background:#101112}',
       '#imdb-mme-preview>div+div{margin-top:8px}',
       '#imdb-mme-preview .mme-sample-badge{', BADGE_CSS, ';max-width:100%}',
+      '#imdb-mme-bar .mme-storage{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;padding:7px 12px;',
+      'border-top:1px solid var(--mme-line);color:var(--mme-muted);font-size:12px;font-variant-numeric:tabular-nums}',
+      '#imdb-mme-bar .mme-storage strong{color:#f5f5f6}#imdb-mme-bar .mme-storage span{margin-inline-start:auto}',
       '#imdb-mme-bar button,#imdb-mme-bar summary,#imdb-mme-bar select,#imdb-mme-bar input[type=number]{',
       'font:inherit;color:#f5f5f6;background:#202124;border:1px solid #62656a;border-radius:6px;',
       'padding:5px 10px;min-height:31px}',
@@ -845,8 +866,8 @@
     return button;
   }
 
-  function preferences(userId) {
-    try { return JSON.parse(localStorage.getItem(storageKey(userId) + '-settings')) || {}; }
+  function preferences(userId, sizes) {
+    try { return JSON.parse(readLocal(storageKey(userId) + '-settings', sizes)) || {}; }
     catch (error) { return {}; }
   }
 
@@ -896,7 +917,18 @@
     previewHead.append(previewTitle, saveState, previewActions);
     var preview = document.createElement('div');
     preview.id = 'imdb-mme-preview';
-    previewBox.append(previewHead, preview);
+    var dataKey = storageKey(userId);
+    var settingsKey = dataKey + '-settings';
+    var refreshedKey = dataKey + '-refreshed';
+    var sizes = Object.create(null);
+    var projectedBytes = null;
+    var usage = document.createElement('div');
+    usage.className = 'mme-storage';
+    usage.title = 'Estimated local size of this account’s saved lists, settings and last full refresh time (UTF-16).';
+    var used = document.createElement('strong');
+    var difference = document.createElement('span');
+    usage.append('Storage usage', used, difference);
+    previewBox.append(previewHead, preview, usage);
     var table = document.createElement('div');
     table.className = 'mme-table';
     var more = document.createElement('details');
@@ -914,6 +946,35 @@
     var visibleLists;
     // Keep only unsaved fields in this panel, including across list re-renders.
     var edits = new Map();
+
+    function showUsage() {
+      var bytes = sizes[dataKey] + sizes[settingsKey] + sizes[refreshedKey];
+      var total = (bytes ? '≈ ' : '') + formatBytes(bytes);
+      var delta = projectedBytes - sizes[settingsKey];
+      var change = projectedBytes == null ? '' : !delta ? 'No size change' :
+        (delta > 0 ? '+' : '−') + formatBytes(Math.abs(delta)) + ' after saving';
+      if (used.textContent !== total) used.textContent = total;
+      if (difference.textContent !== change) difference.textContent = change;
+    }
+
+    function storageChanged(event) {
+      if (event.storageArea !== localStorage) return;
+      if (event.key === null) {
+        // A site-wide clear has no separate settings event. Rebase pending edits.
+        Object.keys(sizes).forEach(function (key) { sizes[key] = 0; });
+        syncControls({});
+        return;
+      }
+      if (!(event.key in sizes)) return;
+      sizes[event.key] = entryBytes(event.key, event.newValue);
+      showUsage();
+    }
+
+    function restoreUsage(event) {
+      if (!event.persisted) return;
+      Object.keys(sizes).forEach(function (key) { readLocal(key, sizes); });
+      showUsage();
+    }
 
     function show(message) {
       status.textContent = message;
@@ -977,7 +1038,9 @@
 
     function savePreferences(settings, imported) {
       var clean = validSettings(settings);
-      localStorage.setItem(storageKey(userId) + '-settings', JSON.stringify(clean));
+      var raw = JSON.stringify(clean);
+      localStorage.setItem(settingsKey, raw);
+      sizes[settingsKey] = entryBytes(settingsKey, raw);
       edits.clear();
       if (!imported && syncHighlights) syncHighlights(clean);
       else startHighlight(renderedStored, clean);
@@ -999,10 +1062,10 @@
     function render() {
       controls.replaceChildren();
       table.replaceChildren();
-      var saved = validSettings(preferences(userId));
+      var saved = validSettings(preferences(userId, sizes));
       var settings = withEdits(saved);
       var syncRows = [];
-      var stored = loadStored(userId);
+      var stored = loadStored(userId, sizes);
       renderedStored = stored;
       var rows = settingsLists(visibleLists, stored);
       // Use the same colors, priorities and badge names as real links, with
@@ -1012,10 +1075,15 @@
       }) };
       var hasPeople = rows.some(function (list) { return list.type === PEOPLE; });
 
-      function updatePreview(sizeOnly) {
+      function updatePreview(sizeOnly, sameSize) {
         save.disabled = discard.disabled = !edits.size;
         var message = edits.size ? 'Unsaved changes' : '';
         if (saveState.textContent !== message) saveState.textContent = message;
+        if (!sameSize) {
+          // Match Save changes, including defaults for newly edited lists.
+          projectedBytes = edits.size ? entryBytes(settingsKey, JSON.stringify(validSettings(withEdits(saved)))) : null;
+          showUsage();
+        }
         applyBadgeStyle(preview, settings);
         if (sizeOnly) return;
         var maps = buildIndex(sample, settings);
@@ -1046,12 +1114,14 @@
       function edit(id, key, value, fallback) {
         var field = id + '.' + key;
         var original = id ? saved.lists[id]?.[key] ?? fallback : saved[key];
+        // Dragging the color picker replaces one fixed-length hex color with another.
+        var sameSize = key === 'color' && edits.has(field) && value !== original;
         if (value === original) edits.delete(field);
         else edits.set(field, { id: id, key: key, value: value });
         var target = id ? settings.lists[id] : settings;
         target[key] = value;
         if (key === 'palette') syncRows.forEach(function (update) { update(); });
-        updatePreview(key === 'badgeSize');
+        updatePreview(key === 'badgeSize', sameSize);
       }
 
       var appearance = document.createElement('div');
@@ -1070,7 +1140,7 @@
       var palette = appearanceSelect('Color scheme', 'palette', { auto: 'auto', light: 'light', dark: 'dark' });
       var sizeSelect = appearanceSelect('Badge size', 'badgeSize', { small: 'Small', medium: 'Medium', large: 'Large' });
       var positionSelect = appearanceSelect('Badge position', 'badgePosition', { after: 'After name', before: 'Before name' });
-      var last = Number(localStorage.getItem(storageKey(userId) + '-refreshed'));
+      var last = Number(readLocal(refreshedKey, sizes));
       var date = document.createElement('p');
       date.textContent = 'Last full refresh: ' + (last ? new Date(last).toLocaleString() : 'Never');
       controls.append(date, appearance);
@@ -1186,7 +1256,7 @@
     var clear = button(menu, 'Clear highlight data', function () {
       if (refreshController || !confirm('Clear locally saved highlight data?')) return;
       clearStored(userId);
-      localStorage.removeItem(storageKey(userId) + '-refreshed');
+      localStorage.removeItem(refreshedKey);
       rehighlight(userId);
       render();
       show('Saved highlight data cleared.');
@@ -1267,6 +1337,10 @@
       if (!bar.open || !bar.isConnected) return;
       var next = listsFromDocument(document, userId).lists;
       if (JSON.stringify(next) === JSON.stringify(visibleLists)) return;
+      if (!visibleLists) {
+        window.addEventListener('storage', storageChanged);
+        window.addEventListener('pageshow', restoreUsage);
+      }
       visibleLists = next;
       render();
     }
@@ -1306,6 +1380,8 @@
       dispose: function () {
         clearTimeout(scanTimer);
         observer.disconnect();
+        window.removeEventListener('storage', storageChanged);
+        window.removeEventListener('pageshow', restoreUsage);
         syncControls = null;
         bar.remove();
       }
