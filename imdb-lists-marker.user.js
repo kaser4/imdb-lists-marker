@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.1
+// @version       1.80
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -20,12 +20,13 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.79.1';
+  var VERSION = '1.80';
   var HELP_URL = 'https://greasyfork.org/en/scripts/607596-imdb-lists-marker';
   var GQL = 'https://caching.graphql.imdb.com/';
   var PAGE_SIZE = 250;
   var MAX_PAGES = 260;
   var MAX_HTML_PAGES = 220;
+  var LOOKUP_BATCH_SIZE = 1024;
 
   var TITLES = 'Titles';
   var PEOPLE = 'People';
@@ -35,7 +36,7 @@
 
   var TITLE_PATH = /^\/title\/tt0*(\d+)\/?$/;
   var NAME_PATH = /^\/name\/nm0*(\d+)\/?$/;
-  var LISTS_PATH = /^\/user\/[^/]+\/lists\/?$/;
+  var LISTS_PATH = /^\/user\/(ur\d+|p\.[a-zA-Z0-9_-]+)\/lists\/?$/;
 
   var customColors = {
     'Your Watchlist': 'DarkGoldenRod',
@@ -113,17 +114,40 @@
     return next.textContent.slice(at, at + 20).indexOf('true') !== -1;
   }
 
+  // Only the initial document can identify the viewer here. A profile, list
+  // owner or link on the page may belong to someone else.
+  function initialViewerId() {
+    var next = document.getElementById('__NEXT_DATA__');
+    if (next?.tagName !== 'SCRIPT' || next.type !== 'application/json') return '';
+    var raw = next.textContent;
+    if (!/"(?:loggedInUserId|currentUserId|viewer)"\s*:/.test(raw)) return '';
+    var page;
+    try { page = JSON.parse(raw)?.props?.pageProps; } catch (error) { return ''; }
+    if (page?.isLoggedIn !== true) return '';
+    var ids = [page.loggedInUserId, page.currentUserId, page.viewer?.userId, page.viewer?.id];
+    var viewerId = '';
+    for (var id of ids) {
+      if (id === undefined) continue;
+      if (typeof id !== 'string' || !/^ur\d+$/.test(id) || (viewerId && id !== viewerId)) return '';
+      viewerId = id;
+    }
+    return viewerId;
+  }
+
   function readListsPage() {
     var next = document.getElementById('__NEXT_DATA__');
     if (!next) return null;
     var data = JSON.parse(next.textContent);
-    var page = data && data.props && data.props.pageProps;
+    return listsPageInfo(data && data.props && data.props.pageProps);
+  }
+
+  function listsPageInfo(page) {
     if (!page) return null;
     var main = page.mainColumnData || {};
     var profile = main.userProfile || {};
     var name = profile.username && profile.username.text;
     return {
-      isOwner: page.isListOwner === true,
+      isOwner: page.isLoggedIn === false ? false : page.isListOwner,
       userId: profile.userId || '',
       userName: name || ''
     };
@@ -133,8 +157,26 @@
     return 'myMovies-' + userId;
   }
 
-  function loadStored(userId) {
-    var raw = localStorage.getItem(storageKey(userId));
+  // Estimate the UTF-16 size of the stored key and value, not the site's quota.
+  function entryBytes(key, value) {
+    return value == null ? 0 : 2 * (key.length + value.length);
+  }
+
+  function formatBytes(bytes) {
+    if (bytes < 1000) return bytes + ' B';
+    if (bytes < 1000000) return (bytes / 1000).toFixed(2) + ' KB';
+    return (bytes / 1000000).toFixed(2) + ' MB';
+  }
+
+  // Reuse the panel's existing reads. Keep only counts, never a second list copy.
+  function readLocal(key, sizes) {
+    var raw = localStorage.getItem(key);
+    if (sizes) sizes[key] = entryBytes(key, raw);
+    return raw;
+  }
+
+  function loadStored(userId, sizes) {
+    var raw = readLocal(storageKey(userId), sizes);
     if (!raw) return null;
     try {
       var parsed = JSON.parse(raw);
@@ -171,7 +213,8 @@
   var refreshController = null;
 
   async function request(url, options, read) {
-    var signal = refreshController && refreshController.signal;
+    var refresh = options.signal ? null : refreshController;
+    var signal = options.signal || (refresh && refresh.signal);
     for (var attempt = 0; ; attempt++) {
       if (signal && signal.aborted) throw signal.reason;
       var controller = new AbortController();
@@ -181,8 +224,13 @@
       try {
         var response = await fetch(url, Object.assign({}, options, { signal: controller.signal }));
         if (!response.ok) {
-          var error = new Error('HTTP ' + response.status);
-          error.permanent = response.status !== 429 && response.status < 500;
+          var limited = response.status === 429;
+          var error = new Error(limited
+            ? 'IMDb rate limit reached (HTTP 429). Refresh stopped. Saved items were kept. Try again manually later.'
+            : 'HTTP ' + response.status);
+          error.permanent = response.status < 500;
+          // Cancel parallel requests and block fallback requests for this refresh.
+          if (limited && refresh) refresh.abort(error);
           throw error;
         }
         return await read(response);
@@ -356,8 +404,8 @@
     return url.pathname + url.search;
   }
 
-  function fetchHtml(path) {
-    return request(location.origin + path, { credentials: 'same-origin' }, async function (res) {
+  function fetchHtml(path, signal) {
+    return request(location.origin + path, { credentials: 'same-origin', signal: signal }, async function (res) {
       var url = new URL(res.url);
       if (url.origin !== location.origin || url.pathname.includes('/registration/signin')) {
         var error = new Error('Sign in required');
@@ -374,14 +422,25 @@
     return script && JSON.parse(script.textContent).props.pageProps;
   }
 
-  async function verifyOwner(userId) {
+  async function verifyOwner(userId, signal) {
     if (!/^ur\d+$/.test(userId)) throw new Error('Invalid account');
-    var loaded = await fetchHtml('/user/' + userId + '/lists/');
-    var page = pageProps(loaded.html);
-    var profile = page && page.mainColumnData && page.mainColumnData.userProfile;
-    if (!page || page.isListOwner !== true || !profile || profile.userId !== userId) {
+    return verifyListsRoute(userId, signal);
+  }
+
+  // Public p. URLs can refer to profiles stored under numeric ur IDs.
+  // Accept that mapping only from the document for this exact route.
+  function matchesListsProfile(routeId, userId) {
+    return routeId === userId || (routeId.startsWith('p.') && /^ur\d+$/.test(userId));
+  }
+
+  async function verifyListsRoute(routeId, signal) {
+    var loaded = await fetchHtml('/user/' + routeId + '/lists/', signal);
+    var page = listsPageInfo(pageProps(loaded.html));
+    if (!page || page.isOwner !== true || !matchesListsProfile(routeId, page.userId) ||
+        (routeId.startsWith('p.') && LISTS_PATH.exec(loaded.finalPath)?.[1] !== routeId)) {
       throw new Error('Open your own IMDb lists page to connect this account.');
     }
+    return page;
   }
 
   function readListPayload(path) {
@@ -543,7 +602,7 @@
     });
   }
 
-  function listsFromDocument(doc) {
+  function listsFromDocument(doc, userId) {
     var found = [];
     var seen = {};
     var hasNext = false;
@@ -552,6 +611,8 @@
     if (script) {
       try {
         var page = JSON.parse(script.textContent).props.pageProps;
+        // Client-side navigation can leave another profile's initial data in the DOM.
+        if (userId && (page.isListOwner !== true || page.mainColumnData?.userProfile?.userId !== userId)) page = {};
         var main = page.mainColumnData || {};
         var search = main.userListSearch || page.userListSearch;
         absorbListSearch(found, seen, search);
@@ -670,10 +731,10 @@
 
   async function fetchCustomLists(userId) {
     var live = null;
-    if (LISTS_PATH.test(location.pathname)) {
+    if (listsView?.userId === userId) {
       try { live = readListsPage(); } catch (error) {}
     }
-    var visible = live && live.isOwner && live.userId === userId ? listsFromDocument(document).lists : [];
+    var visible = live && live.isOwner === true && live.userId === userId ? listsFromDocument(document).lists : [];
     var parts = await Promise.all([
       collectListsFromSite(userId).catch(function () { return { lists: [], complete: false }; }),
       fetchCustomListsGraphql(userId).then(function (lists) {
@@ -709,8 +770,23 @@
     return order;
   }
 
+  var BADGE_SIZES = { small: '.56em', medium: '.7em', large: '.875em' };
+  var BADGE_CSS = 'display:inline-block;margin-inline:var(--imdb-mme-badge-gap,.45em 0);padding:0 .35em;border:1px solid;border-radius:.3em;font-size:var(--imdb-mme-badge-size,.7em)';
+
+  function badgeSize(value) {
+    return value === 'small' || value === 'large' ? value : 'medium';
+  }
+
+  // Preview styles stay local until the user saves.
+  function applyBadgeStyle(scope, settings) {
+    scope.style.setProperty('--imdb-mme-badge-size', BADGE_SIZES[badgeSize(settings.badgeSize)]);
+    scope.style.setProperty('--imdb-mme-badge-gap', settings.badgePosition === 'before' ? '0 .45em' : '.45em 0');
+  }
+
   function installPanelStyle() {
+    if (document.getElementById('imdb-mme-panel-style')) return;
     var style = document.createElement('style');
+    style.id = 'imdb-mme-panel-style';
     style.textContent = [
       '#imdb-mme-bar{--mme-gold:#edc34f;--mme-line:#3d3f43;--mme-muted:#bbbfc5;color:#f5f5f6;color-scheme:dark;',
       'box-sizing:border-box;background:#191a1c;border:1px solid #51545a;border-radius:8px;',
@@ -727,15 +803,29 @@
       '#imdb-mme-bar .mme-header{padding:2px 0 12px;border-bottom:1px solid var(--mme-line)}',
       '#imdb-mme-bar .mme-title{font-size:21px;font-weight:750;margin:0;line-height:1.2}',
       '#imdb-mme-bar .mme-controls{padding:10px 0;color:var(--mme-muted)}',
+      '#imdb-mme-bar .mme-appearance{display:flex;align-items:center;flex-wrap:wrap;gap:8px 18px}',
+      '#imdb-mme-bar .mme-appearance label{display:inline-flex;align-items:center}',
       '#imdb-mme-bar .mme-controls p{margin:0}#imdb-mme-bar .mme-controls select{margin-inline-start:8px}',
+      '#imdb-mme-bar .mme-preview{margin:2px 0 12px;border:1px solid var(--mme-line);border-radius:6px;overflow:hidden}',
+      '#imdb-mme-bar .mme-preview-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px;background:#232427;padding:8px 12px}',
+      '#imdb-mme-bar .mme-preview-head strong{margin-inline-end:auto}',
+      '#imdb-mme-bar .mme-preview-actions{display:flex;flex-wrap:wrap;gap:8px;margin-inline-start:auto}',
+      '#imdb-mme-bar .mme-save-state{color:var(--mme-gold);font-size:12px}',
+      '#imdb-mme-preview{padding:14px 12px;font-size:19px;color:#202124;background:#fff;overflow-wrap:anywhere}',
+      '#imdb-mme-preview.mme-dark{color:#f5f5f6;background:#101112}',
+      '#imdb-mme-preview>div+div{margin-top:8px}',
+      '#imdb-mme-preview .mme-sample-badge{', BADGE_CSS, ';max-width:100%}',
+      '#imdb-mme-bar .mme-storage{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;padding:7px 12px;',
+      'border-top:1px solid var(--mme-line);color:var(--mme-muted);font-size:12px;font-variant-numeric:tabular-nums}',
+      '#imdb-mme-bar .mme-storage strong{color:#f5f5f6}#imdb-mme-bar .mme-storage span{margin-inline-start:auto}',
       '#imdb-mme-bar button,#imdb-mme-bar summary,#imdb-mme-bar select,#imdb-mme-bar input[type=number]{',
       'font:inherit;color:#f5f5f6;background:#202124;border:1px solid #62656a;border-radius:6px;',
       'padding:5px 10px;min-height:31px}',
       '#imdb-mme-bar button,#imdb-mme-bar summary,#imdb-mme-bar select{cursor:pointer}',
       '#imdb-mme-bar button:hover:not(:disabled),#imdb-mme-bar summary:hover{background:#353639}',
       '#imdb-mme-bar button:disabled{opacity:.55;cursor:default}',
-      '#imdb-mme-bar button.mme-primary{background:var(--mme-gold);color:#181406;border-color:var(--mme-gold);font-weight:700}',
-      '#imdb-mme-bar button.mme-primary:hover:not(:disabled){background:#f8d77c}',
+      '#imdb-mme-bar button.mme-primary,#imdb-mme-bar button.mme-save{background:var(--mme-gold);color:#181406;border-color:var(--mme-gold);font-weight:700}',
+      '#imdb-mme-bar button.mme-primary:hover:not(:disabled),#imdb-mme-bar button.mme-save:hover:not(:disabled){background:#f8d77c}',
       '#imdb-mme-bar :focus-visible{outline:2px solid var(--mme-gold);outline-offset:2px}',
       '#imdb-mme-bar .mme-more{position:relative}',
       '#imdb-mme-bar .mme-menu{position:absolute;z-index:5;inset-inline-end:0;top:calc(100% + 5px);',
@@ -774,16 +864,13 @@
     return button;
   }
 
-  function preferences(userId) {
-    try { return JSON.parse(localStorage.getItem(storageKey(userId) + '-settings')) || {}; }
+  function preferences(userId, sizes) {
+    try { return JSON.parse(readLocal(storageKey(userId) + '-settings', sizes)) || {}; }
     catch (error) { return {}; }
   }
 
-  function installListsPage(page) {
-    var heading = document.querySelector('h1');
-    if (!heading || document.getElementById('imdb-mme-bar')) return;
+  function installListsPage(page, heading) {
     var userId = page.userId;
-    currentUser = userId;
     var bar = document.createElement('details');
     bar.id = 'imdb-mme-bar';
     installPanelStyle();
@@ -806,6 +893,40 @@
     status.setAttribute('role', 'status');
     var controls = document.createElement('div');
     controls.className = 'mme-controls';
+    var previewBox = document.createElement('section');
+    previewBox.className = 'mme-preview';
+    previewBox.setAttribute('aria-label', 'Live preview');
+    var previewHead = document.createElement('div');
+    previewHead.className = 'mme-preview-head';
+    var previewTitle = document.createElement('strong');
+    previewTitle.textContent = 'Live preview';
+    var saveState = document.createElement('span');
+    saveState.className = 'mme-save-state';
+    saveState.setAttribute('role', 'status');
+    var discard = makeButton('Discard', 'Discard unsaved appearance changes', function () {
+      edits.clear();
+      syncControls(preferences(userId));
+    });
+    var save = makeButton('Save changes', 'Save appearance changes', saveAppearance);
+    save.className = 'mme-save';
+    var previewActions = document.createElement('div');
+    previewActions.className = 'mme-preview-actions';
+    previewActions.append(discard, save);
+    previewHead.append(previewTitle, saveState, previewActions);
+    var preview = document.createElement('div');
+    preview.id = 'imdb-mme-preview';
+    var dataKey = storageKey(userId);
+    var settingsKey = dataKey + '-settings';
+    var refreshedKey = dataKey + '-refreshed';
+    var sizes = Object.create(null);
+    var projectedBytes = null;
+    var usage = document.createElement('div');
+    usage.className = 'mme-storage';
+    usage.title = 'Estimated local size of this account’s saved lists, settings and last full refresh time (UTF-16).';
+    var used = document.createElement('strong');
+    var difference = document.createElement('span');
+    usage.append('Storage usage', used, difference);
+    previewBox.append(previewHead, preview, usage);
     var table = document.createElement('div');
     table.className = 'mme-table';
     var more = document.createElement('details');
@@ -821,6 +942,37 @@
     var running = false;
     var renderedStored;
     var visibleLists;
+    // Keep only unsaved fields in this panel, including across list re-renders.
+    var edits = new Map();
+
+    function showUsage() {
+      var bytes = sizes[dataKey] + sizes[settingsKey] + sizes[refreshedKey];
+      var total = (bytes ? '≈ ' : '') + formatBytes(bytes);
+      var delta = projectedBytes - sizes[settingsKey];
+      var change = projectedBytes == null ? '' : !delta ? 'No size change' :
+        (delta > 0 ? '+' : '−') + formatBytes(Math.abs(delta)) + ' after saving';
+      if (used.textContent !== total) used.textContent = total;
+      if (difference.textContent !== change) difference.textContent = change;
+    }
+
+    function storageChanged(event) {
+      if (event.storageArea !== localStorage) return;
+      if (event.key === null) {
+        // A site-wide clear has no separate settings event. Rebase pending edits.
+        Object.keys(sizes).forEach(function (key) { sizes[key] = 0; });
+        syncControls({});
+        return;
+      }
+      if (!(event.key in sizes)) return;
+      sizes[event.key] = entryBytes(event.key, event.newValue);
+      showUsage();
+    }
+
+    function restoreUsage(event) {
+      if (!event.persisted) return;
+      Object.keys(sizes).forEach(function (key) { readLocal(key, sizes); });
+      showUsage();
+    }
 
     function show(message) {
       status.textContent = message;
@@ -843,7 +995,7 @@
       finally {
         setBusy(false);
         rehighlight(userId);
-        render();
+        if (bar.isConnected) render();
       }
     }
 
@@ -857,7 +1009,8 @@
     }
 
     function validSettings(input) {
-      var clean = { palette: 'auto', lists: {} };
+      var clean = { palette: 'auto', badgeSize: badgeSize(input?.badgeSize),
+        badgePosition: input?.badgePosition === 'before' ? 'before' : 'after', lists: {} };
       if (input && ['auto', 'light', 'dark'].includes(input.palette)) clean.palette = input.palette;
       Object.entries(input && input.lists || {}).forEach(function (pair) {
         var id = pair[0], item = pair[1];
@@ -872,29 +1025,123 @@
       return clean;
     }
 
-    function savePreferences(settings) {
+    function withEdits(saved) {
+      var draft = validSettings(saved);
+      edits.forEach(function (edit) {
+        var target = edit.id ? (draft.lists[edit.id] ||= {}) : draft;
+        target[edit.key] = edit.value;
+      });
+      return draft;
+    }
+
+    function savePreferences(settings, imported) {
       var clean = validSettings(settings);
-      localStorage.setItem(storageKey(userId) + '-settings', JSON.stringify(clean));
-      startHighlight(renderedStored, clean);
+      var raw = JSON.stringify(clean);
+      localStorage.setItem(settingsKey, raw);
+      sizes[settingsKey] = entryBytes(settingsKey, raw);
+      edits.clear();
+      if (!imported && syncHighlights) syncHighlights(clean);
+      else startHighlight(renderedStored, clean);
+      return clean;
+    }
+
+    function saveAppearance() {
+      if (!edits.size || !bar.isConnected || currentUser !== userId) return;
+      // Preserve unrelated changes saved by another tab while the preview was open.
+      try {
+        var clean = savePreferences(withEdits(preferences(userId)));
+        syncControls(clean);
+        saveState.textContent = 'Saved';
+      } catch (error) {
+        saveState.textContent = 'Could not save changes.';
+      }
     }
 
     function render() {
       controls.replaceChildren();
       table.replaceChildren();
-      var settings = validSettings(preferences(userId));
-      var stored = loadStored(userId);
+      var saved = validSettings(preferences(userId, sizes));
+      var settings = withEdits(saved);
+      var syncRows = [];
+      var stored = loadStored(userId, sizes);
       renderedStored = stored;
-      var palette = document.createElement('select');
-      palette.setAttribute('aria-label', 'Color scheme');
-      ['auto', 'light', 'dark'].forEach(function (value) { palette.add(new Option(value, value)); });
-      palette.value = settings.palette;
-      palette.onchange = function () { settings.palette = palette.value; savePreferences(settings); };
-      var paletteLabel = document.createElement('label');
-      paletteLabel.append('Color scheme ', palette);
-      var last = Number(localStorage.getItem(storageKey(userId) + '-refreshed'));
+      var rows = settingsLists(visibleLists, stored);
+      // Use the same colors, priorities and badge names as real links, with
+      // one synthetic entry per list. No saved titles are read while editing.
+      var sample = { myLists: rows.map(function (list) {
+        return { id: list.id, name: list.name, type: list.type, color: list.color, ids: { sample: {} } };
+      }) };
+      var hasPeople = rows.some(function (list) { return list.type === PEOPLE; });
+
+      function updatePreview(sizeOnly, sameSize) {
+        save.disabled = discard.disabled = !edits.size;
+        var message = edits.size ? 'Unsaved changes' : '';
+        if (saveState.textContent !== message) saveState.textContent = message;
+        if (!sameSize) {
+          // Match Save changes, including defaults for newly edited lists.
+          projectedBytes = edits.size ? entryBytes(settingsKey, JSON.stringify(validSettings(withEdits(saved)))) : null;
+          showUsage();
+        }
+        applyBadgeStyle(preview, settings);
+        if (sizeOnly) return;
+        var maps = buildIndex(sample, settings);
+        function example(type, label) {
+          var line = document.createElement('div');
+          var name = document.createElement('span');
+          name.textContent = label;
+          line.appendChild(name);
+          var rec = maps[type].get('sample');
+          if (rec?.color) {
+            name.style.color = rec.color;
+            name.style.fontWeight = '700';
+          }
+          if (rec) {
+            var badges = rec.lines.filter(function (item) { return item.showBadge; }).map(function (item) {
+              return makeBadge(item, 'mme-sample-badge');
+            });
+            placeBadges(line, badges, settings.badgePosition === 'before');
+          }
+          return line;
+        }
+        var examples = [example(TITLES, 'Example title')];
+        if (hasPeople) examples.push(example(PEOPLE, 'Example person'));
+        preview.classList.toggle('mme-dark', darkPalette(settings.palette));
+        preview.replaceChildren(...examples);
+      }
+
+      function edit(id, key, value, fallback) {
+        var field = id + '.' + key;
+        var original = id ? saved.lists[id]?.[key] ?? fallback : saved[key];
+        // Dragging the color picker replaces one fixed-length hex color with another.
+        var sameSize = key === 'color' && edits.has(field) && value !== original;
+        if (value === original) edits.delete(field);
+        else edits.set(field, { id: id, key: key, value: value });
+        var target = id ? settings.lists[id] : settings;
+        target[key] = value;
+        if (key === 'palette') syncRows.forEach(function (update) { update(); });
+        updatePreview(key === 'badgeSize', sameSize);
+      }
+
+      var appearance = document.createElement('div');
+      appearance.className = 'mme-appearance';
+      function appearanceSelect(title, key, values) {
+        var label = document.createElement('label');
+        var select = document.createElement('select');
+        select.setAttribute('aria-label', title);
+        Object.entries(values).forEach(function (pair) { select.add(new Option(pair[1], pair[0])); });
+        select.value = settings[key];
+        select.onchange = function () { edit('', key, select.value); };
+        label.append(title, select);
+        appearance.appendChild(label);
+        return select;
+      }
+      var palette = appearanceSelect('Color scheme', 'palette', { auto: 'auto', light: 'light', dark: 'dark' });
+      var sizeSelect = appearanceSelect('Badge size', 'badgeSize', { small: 'Small', medium: 'Medium', large: 'Large' });
+      var positionSelect = appearanceSelect('Badge position', 'badgePosition', { after: 'After name', before: 'Before name' });
+      var last = Number(readLocal(refreshedKey, sizes));
       var date = document.createElement('p');
       date.textContent = 'Last full refresh: ' + (last ? new Date(last).toLocaleString() : 'Never');
-      controls.append(date, paletteLabel);
+      controls.append(date, appearance);
       var headings = document.createElement('div');
       headings.className = 'mme-row mme-labels';
       ['List', 'Color', 'Priority', 'Color name', 'Show badge', ''].forEach(function (label, index) {
@@ -908,10 +1155,9 @@
         element.append(content);
         return element;
       }
-      settingsLists(visibleLists, stored).forEach(function (list, index) {
+      rows.forEach(function (list, index) {
         var row = document.createElement('div');
         row.className = 'mme-row';
-        var item = settings.lists[list.id] || (settings.lists[list.id] = {});
         var state = stored && stored.status && stored.status[list.id];
         var detail = list.ids ? Object.keys(list.ids).length.toLocaleString() + ' items' +
           (state && state.state !== 'complete' ? ' · ' + state.state : '') :
@@ -937,27 +1183,46 @@
         var color = document.createElement('input');
         color.type = 'color';
         color.setAttribute('aria-label', list.name + ' color');
-        color.value = item.color || ({ DarkGoldenRod: '#b8860b', Green: '#008000', DarkGreen: '#006400',
+        var defaultColor = ({ DarkGoldenRod: '#b8860b', Green: '#008000', DarkGreen: '#006400',
           DarkMagenta: '#8b008b', DarkCyan: '#008b8b' })[list.color] || '#008b8b';
-        color.onchange = function () { item.color = color.value; savePreferences(settings); };
+        function swatch() {
+          var base = paletteColor(list.color, settings.palette);
+          return /^#[0-9a-f]{6}$/i.test(base) ? base : defaultColor;
+        }
+        color.oninput = color.onchange = function () {
+          var value = !saved.lists[list.id]?.color && color.value === swatch() ? undefined : color.value;
+          edit(list.id, 'color', value);
+        };
         var rank = document.createElement('input');
         rank.type = 'number';
         rank.min = '1';
-        rank.value = item.rank == null ? index + 1 : item.rank;
         rank.setAttribute('aria-label', list.name + ' priority (lower first)');
-        rank.onchange = function () { item.rank = rank.value === '' ? null : rank.valueAsNumber; savePreferences(settings); };
-        function toggle(title, key, checked) {
+        rank.oninput = rank.onchange = function () {
+          var value = rank.value === '' ? null : rank.valueAsNumber;
+          if (saved.lists[list.id]?.rank == null && value === index + 1) value = null;
+          edit(list.id, 'rank', value, null);
+        };
+        function toggle(title, key) {
           var box = document.createElement('input');
           box.type = 'checkbox';
           box.className = 'mme-switch';
           box.setAttribute('role', 'switch');
-          box.checked = checked;
           box.setAttribute('aria-label', list.name + ' ' + title);
-          box.onchange = function () { item[key] = box.checked; savePreferences(settings); };
+          box.onchange = function () { edit(list.id, key, box.checked, key === 'badge'); };
           return box;
         }
-        row.append(cell(color), cell(rank), cell(toggle('Color name', 'colorName', item.colorName === true)),
-          cell(toggle('Show badge', 'badge', item.badge !== false)));
+        var nameSwitch = toggle('Color name', 'colorName');
+        var badgeSwitch = toggle('Show badge', 'badge');
+        function syncRow() {
+          var item = settings.lists[list.id] || (settings.lists[list.id] = {});
+          color.value = item.color || swatch();
+          rank.value = item.rank == null ? index + 1 : item.rank;
+          nameSwitch.checked = item.colorName === true;
+          badgeSwitch.checked = item.badge !== false;
+        }
+        syncRow();
+        syncRows.push(syncRow);
+        row.append(cell(color), cell(rank), cell(nameSwitch), cell(badgeSwitch));
         var refreshList = makeButton('Refresh list', 'Refresh only ' + list.name, function () {
           run(false, list);
         });
@@ -966,6 +1231,16 @@
         row.appendChild(cell(refreshList));
         table.appendChild(row);
       });
+      syncControls = function (next) {
+        saved = validSettings(next);
+        settings = withEdits(saved);
+        palette.value = settings.palette;
+        sizeSelect.value = settings.badgeSize;
+        positionSelect.value = settings.badgePosition;
+        syncRows.forEach(function (update) { update(); });
+        updatePreview();
+      };
+      updatePreview();
     }
 
     var all = button(actions, 'Refresh all', function () { run(false); });
@@ -979,7 +1254,7 @@
     var clear = button(menu, 'Clear highlight data', function () {
       if (refreshController || !confirm('Clear locally saved highlight data?')) return;
       clearStored(userId);
-      localStorage.removeItem(storageKey(userId) + '-refreshed');
+      localStorage.removeItem(refreshedKey);
       rehighlight(userId);
       render();
       show('Saved highlight data cleared.');
@@ -1038,7 +1313,7 @@
           saveStored(userId, page.userName, stored.myLists, orderIndexes(stored.myLists), {});
           renderedStored = stored;
         }
-        savePreferences(backup.settings);
+        savePreferences(backup.settings, true);
         render();
         show('Backup imported.');
       } catch (error) { show('Import failed. ' + error.message); }
@@ -1048,7 +1323,7 @@
     button(menu, "What's this?", function () {
       window.open(HELP_URL, '_blank', 'noopener,noreferrer');
     });
-    body.append(header, controls, table, status, file);
+    body.append(header, controls, previewBox, table, status, file);
     bar.append(disclosure, body);
     bar.addEventListener('focusout', function (event) {
       if (more.open && event.relatedTarget && !more.contains(event.relatedTarget)) more.open = false;
@@ -1057,26 +1332,30 @@
 
     var scanTimer;
     function renderVisibleLists() {
-      if (!bar.open) return;
-      var next = listsFromDocument(document).lists;
+      if (!bar.open || !bar.isConnected) return;
+      var next = listsFromDocument(document, userId).lists;
       if (JSON.stringify(next) === JSON.stringify(visibleLists)) return;
+      if (!visibleLists) {
+        window.addEventListener('storage', storageChanged);
+        window.addEventListener('pageshow', restoreUsage);
+      }
       visibleLists = next;
       render();
     }
 
     bar.addEventListener('toggle', function () {
-      if (bar.open) renderVisibleLists();
-      else {
+      if (bar.open && bar.isConnected) {
+        renderVisibleLists();
+        observer.observe(document.body, {
+          childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['href']
+        });
+      } else {
         more.open = false;
         clearTimeout(scanTimer);
+        observer.disconnect();
       }
     });
     var observer = new MutationObserver(function (changes) {
-      if (!bar.isConnected || location.pathname.replace(/\/$/, '') !== '/user/' + userId + '/lists') {
-        clearTimeout(scanTimer);
-        observer.disconnect();
-        return;
-      }
       if (!bar.open) return;
       var selector = 'a[href*="/list/ls"]';
       function hasListLink(node) {
@@ -1094,9 +1373,17 @@
       clearTimeout(scanTimer);
       scanTimer = setTimeout(renderVisibleLists, 150);
     });
-    observer.observe(document.querySelector('main') || document.body, {
-      childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['href']
-    });
+    return {
+      bar: bar,
+      dispose: function () {
+        clearTimeout(scanTimer);
+        observer.disconnect();
+        window.removeEventListener('storage', storageChanged);
+        window.removeEventListener('pageshow', restoreUsage);
+        syncControls = null;
+        bar.remove();
+      }
+    };
   }
 
   async function refreshData(page, show, resume, only) {
@@ -1328,6 +1615,7 @@
     var lists = stored.myLists || [];
     var order = stored.listOrder && stored.listOrder.length ? stored.listOrder : orderIndexes(lists);
     var groups = { Titles: [], People: [] };
+    var layout = [];
     order.map(function (index, position) {
       var list = lists[index];
       var rank = list && (options[list.id] || {}).rank;
@@ -1339,6 +1627,7 @@
       var colorName = display.colorName === true;
       var showBadge = display.badge !== false && !(display.badge == null && display.hidden === true);
       if (!colorName && !showBadge) return;
+      layout.push([list.id, colorName, showBadge]);
       groups[list.type].push({
         list: list, colorName: colorName, showBadge: showBadge,
         color: display.color || paletteColor(list.color || listColor(list.name, list.type), settings.palette),
@@ -1347,10 +1636,14 @@
     });
 
     function forType(type) {
-      var memo = new Map();
+      // Retain at most two batches of lookups per type, independent of saved lists.
+      var recent = new Map();
+      var previous;
       return { get: function (code) {
-        if (memo.has(code)) return memo.get(code);
-        var rec = { color: '', lines: [], imdb: '' };
+        if (!groups[type].length) return;
+        if (recent.has(code)) return recent.get(code);
+        if (previous && previous.has(code)) return previous.get(code);
+        var rec = { type: type, code: code, color: '', lines: [], imdb: '' };
         groups[type].forEach(function (item) {
           var list = item.list;
           if (!Object.prototype.hasOwnProperty.call(list.ids, code)) return;
@@ -1366,29 +1659,64 @@
             color: item.color, showBadge: item.showBadge });
         });
         var result = rec.lines.length ? rec : undefined;
-        memo.set(code, result);
+        if (recent.size >= LOOKUP_BATCH_SIZE) {
+          previous = recent;
+          recent = new Map();
+        }
+        recent.set(code, result);
         return result;
       } };
     }
 
-    var maps = {};
+    var maps = { layout: JSON.stringify(layout) };
     maps[TITLES] = forType(TITLES);
     maps[PEOPLE] = forType(PEOPLE);
     return maps;
   }
 
   var painted = new Map();
+  var ownBadges = new WeakSet();
+  var waitingForText = new Set();
+
+  function darkPalette(scheme) {
+    return scheme === 'dark' || (scheme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
 
   function paletteColor(color, scheme) {
-    var dark = scheme === 'dark' || (scheme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
     var darkColors = { DarkGoldenRod: '#ffd666', Green: '#8ee49b', DarkGreen: '#9de693',
       DarkMagenta: '#f4a3f4', DarkCyan: '#75dce5' };
-    return dark ? darkColors[color] || color : color;
+    return darkPalette(scheme) ? darkColors[color] || color : color;
+  }
+
+  function makeBadge(line, className) {
+    var chip = document.createElement('span');
+    chip.className = className;
+    chip.textContent = line.badgeLabel;
+    chip.style.setProperty('color', line.color, 'important');
+    return chip;
+  }
+
+  // Work inward from the chosen edge so missing badges can be restored in
+  // priority order without replacing the site's text, links or nested spans.
+  function placeBadges(el, badges, before) {
+    var neighbor = null;
+    for (var i = 0; i < badges.length; i++) {
+      var chip = badges[before ? i : badges.length - 1 - i];
+      if (before) {
+        var next = neighbor ? neighbor.nextSibling : el.firstChild;
+        if (next !== chip) el.insertBefore(chip, next);
+      } else if (chip.parentNode !== el || chip.nextSibling !== neighbor) {
+        el.insertBefore(chip, neighbor);
+      }
+      neighbor = chip;
+    }
   }
 
   function clearPaint(el) {
     var record = painted.get(el);
     if (!record) return;
+    waitingForText.delete(el);
+    if (el === tipTarget) hideActiveTip();
     el.classList.remove('imdb-mme-mark');
     if (record.color) el.style.setProperty('--imdb-mme-color', record.color, record.priority);
     else el.style.removeProperty('--imdb-mme-color');
@@ -1398,9 +1726,13 @@
     painted.delete(el);
   }
 
-  function paint(el, rec) {
+  function paint(el, rec, before) {
     var prior = painted.get(el);
-    if (prior && prior.rec === rec) return;
+    // A visible badge may outlive the cached result that created it.
+    if (prior && prior.rec.type === rec.type && prior.rec.code === rec.code) {
+      ensureBadges(el, prior, before);
+      return;
+    }
     clearPaint(el);
     var record = { rec: rec, color: el.style.getPropertyValue('--imdb-mme-color'),
       priority: el.style.getPropertyPriority('--imdb-mme-color') };
@@ -1414,17 +1746,43 @@
       el.tabIndex = 0;
       record.tab = true;
     }
-    if (el.textContent.trim()) {
-      record.badges = rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
-        var chip = document.createElement('span');
-        chip.className = 'imdb-mme-badge';
-        chip.textContent = line.badgeLabel;
-        chip.style.setProperty('color', line.color, 'important');
-        el.appendChild(chip);
+    ensureBadges(el, record, before);
+  }
+
+  function ensureBadges(el, record, before) {
+    var badges = record.badges;
+    if (badges) {
+      if (waitingForText.size) waitingForText.delete(el);
+      if (badges.every(function (chip) { return chip.parentNode === el; })) {
+        placeBadges(el, badges, before);
+        return;
+      }
+      // Replacing innerHTML can leave copies of the original badges.
+      for (var i = el.children.length - 1; i >= 0; i--) {
+        var child = el.children[i];
+        if (child.classList.contains('imdb-mme-badge') && !ownBadges.has(child)) {
+          ownBadges.add(child);
+          child.remove();
+        }
+      }
+      if (!el.textContent.trim()) {
+        // A replacement label may be filled inside a nested span on a later frame.
+        if (el.tagName === 'A') waitingForText.add(el);
+        return;
+      }
+    } else {
+      if (!el.textContent.trim()) return;
+      badges = record.badges = record.rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
+        var chip = makeBadge(line, 'imdb-mme-badge');
+        ownBadges.add(chip);
         return chip;
       });
     }
+    placeBadges(el, badges, before);
   }
+
+  var activeTip;
+  var tipFrame = null;
 
   function ensureTip() {
     var tip = document.getElementById('imdb-mme-tip');
@@ -1434,9 +1792,12 @@
     tip.setAttribute('role', 'tooltip');
     tip.style.cssText = [
       'position: fixed',
+      'top: 0',
+      'left: 0',
       'z-index: 100000',
       'display: none',
-      'max-width: 420px',
+      'max-width: min(420px, calc(100% - 36px))',
+      'overflow-wrap: anywhere',
       'padding: 6px 10px',
       'background: #333',
       'color: #fff',
@@ -1475,29 +1836,70 @@
     });
 
     tip.style.display = 'block';
-    moveTip(event);
+    activeTip = { element: tip, x: event.clientX, y: event.clientY };
+    moveTip();
+    document.addEventListener('mousemove', queueTipMove, { passive: true });
+    window.addEventListener('resize', queueTipMove);
   }
 
-  function moveTip(event) {
-    var tip = document.getElementById('imdb-mme-tip');
-    if (!tip || tip.style.display === 'none') return;
-    var x = event.clientX + 16;
-    var y = event.clientY + 18;
-    if (x + tip.offsetWidth > window.innerWidth - 8) x = Math.max(8, event.clientX - tip.offsetWidth - 12);
-    if (y + tip.offsetHeight > window.innerHeight - 8) y = Math.max(8, event.clientY - tip.offsetHeight - 12);
-    tip.style.left = x + 'px';
-    tip.style.top = y + 'px';
+  function queueTipMove(event) {
+    if (!activeTip) return;
+    if (event.type === 'resize') activeTip.bounds = null;
+    else {
+      activeTip.x = event.clientX;
+      activeTip.y = event.clientY;
+    }
+    // Use just the latest pointer position for the next browser frame.
+    if (tipFrame === null) tipFrame = requestAnimationFrame(function () {
+      tipFrame = null;
+      moveTip();
+    });
+  }
+
+  function moveTip() {
+    var tip = activeTip;
+    if (!tip) return;
+    if (!tip.bounds) {
+      var viewport = document.documentElement;
+      tip.bounds = {
+        width: tip.element.offsetWidth, height: tip.element.offsetHeight,
+        right: viewport.clientWidth - 8, bottom: viewport.clientHeight - 8
+      };
+    }
+    var box = tip.bounds;
+    var x = tip.x + 16;
+    var y = tip.y + 18;
+    if (x + box.width > box.right) x = tip.x - box.width - 12;
+    if (y + box.height > box.bottom) y = tip.y - box.height - 12;
+    x = Math.max(8, Math.min(x, box.right - box.width));
+    y = Math.max(8, Math.min(y, box.bottom - box.height));
+    tip.element.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)';
   }
 
   function hideTip() {
-    var tip = document.getElementById('imdb-mme-tip');
-    if (tip) tip.style.display = 'none';
+    if (!activeTip) return;
+    document.removeEventListener('mousemove', queueTipMove);
+    window.removeEventListener('resize', queueTipMove);
+    if (tipFrame !== null) cancelAnimationFrame(tipFrame);
+    tipFrame = null;
+    activeTip.element.style.display = 'none';
+    activeTip = null;
   }
 
   var tipTarget;
-  var highlightObserver;
+  var stopHighlight;
+  var syncControls;
+  var syncHighlights;
   var initialized = false;
   var currentUser = '';
+
+  // The writing tab already updated itself. Other tabs only read display preferences.
+  function syncAppearance() {
+    if (!currentUser) return;
+    var settings = preferences(currentUser);
+    if (syncControls) syncControls(settings);
+    if (syncHighlights) syncHighlights(settings);
+  }
 
   function openTip(el, point) {
     if (tipTarget && tipTarget !== el) hideActiveTip();
@@ -1525,13 +1927,12 @@
     initialized = true;
     var style = document.createElement('style');
     style.textContent = '.imdb-mme-colored, h1.imdb-mme-colored > span:not(.imdb-mme-badge) {color:var(--imdb-mme-color)!important;font-weight:700!important}' +
-      '.imdb-mme-badge{display:inline-block;margin-inline-start:.45em;padding:0 .35em;border:1px solid;border-radius:.3em;font-size:.7em}';
+      '.imdb-mme-badge{' + BADGE_CSS + '}';
     document.head.appendChild(style);
     document.addEventListener('mouseover', function (event) {
       var el = event.target.closest && event.target.closest('.imdb-mme-mark');
       if (painted.has(el) && el !== tipTarget) openTip(el, event);
     });
-    document.addEventListener('mousemove', function (event) { if (tipTarget) moveTip(event); });
     document.addEventListener('mouseout', function (event) {
       if (tipTarget && !tipTarget.contains(event.relatedTarget)) hideActiveTip();
     });
@@ -1545,15 +1946,60 @@
   }
 
   function startHighlight(stored, settings) {
-    if (highlightObserver) highlightObserver.disconnect();
+    if (stopHighlight) {
+      stopHighlight();
+      stopHighlight = null;
+      syncHighlights = null;
+    }
     hideActiveTip();
     painted.forEach(function (_, el) { clearPaint(el); });
     if (!stored) return;
     initializeHighlight();
+    applyBadgeStyle(document.documentElement, settings);
+    var before = settings.badgePosition === 'before';
     var maps = buildIndex(stored, settings);
+    syncHighlights = function (next) {
+      applyBadgeStyle(document.documentElement, next);
+      var moved = before !== (next.badgePosition === 'before');
+      before = next.badgePosition === 'before';
+      var previous = settings;
+      settings = next;
+      // Size and position changes reuse the existing index and badge nodes.
+      if ((moved || previous.badgeSize !== next.badgeSize) && (previous.palette || 'auto') === (next.palette || 'auto') &&
+          JSON.stringify(previous.lists || {}) === JSON.stringify(next.lists || {})) {
+        if (moved) painted.forEach(function (record, el) {
+          if (record.badges?.length && el.isConnected) ensureBadges(el, record, before);
+        });
+        return;
+      }
+      var updated = buildIndex(stored, next);
+      if (updated.layout !== maps.layout) {
+        // List order or visibility changed, so links may need different badges.
+        startHighlight(stored, next);
+        return;
+      }
+      // For color changes keep the existing nodes, hover state and observer.
+      maps = updated;
+      painted.forEach(function (record, el) {
+        var prior = record.rec;
+        var rec = maps[prior.type].get(prior.code);
+        if (rec.color !== prior.color) el.style.setProperty('--imdb-mme-color', rec.color);
+        if (record.badges && record.badges.length) {
+          var badgeIndex = 0;
+          rec.lines.forEach(function (line, index) {
+            if (!line.showBadge) return;
+            var chip = record.badges[badgeIndex++];
+            if (line.color !== prior.lines[index].color) chip.style.setProperty('color', line.color, 'important');
+          });
+        }
+        record.rec = rec;
+        if (moved && record.badges?.length) ensureBadges(el, record, before);
+      });
+    };
     var heading;
     var pending = new Set();
-    var frame;
+    var checkDetached = false;
+    var frame = null;
     function getRecord(path) {
       var title = TITLE_PATH.exec(path);
       var person = !title && NAME_PATH.exec(path);
@@ -1562,43 +2008,79 @@
     }
     function anchor(el) {
       var rec = el.origin === location.origin && getRecord(el.pathname);
-      if (rec) paint(el, rec);
+      if (rec) paint(el, rec, before);
       else clearPaint(el);
     }
     function scan(root) {
+      if (!root.isConnected) return;
+      // If a container and its children arrived together, scan just the container.
+      if (pending.size > 1) {
+        for (var parent = root.parentElement; parent; parent = parent.parentElement) {
+          if (pending.has(parent)) return;
+        }
+      }
+      // Include marked links whose href was removed during the same batch.
+      if (root.childElementCount) root.querySelectorAll('a[href], a.imdb-mme-mark').forEach(anchor);
       if (root.tagName === 'A') anchor(root);
-      root.querySelectorAll('a[href]').forEach(anchor);
+    }
+    function scheduleFlush() {
+      if (frame === null) frame = requestAnimationFrame(flush);
     }
     function flush() {
-      frame = 0;
-      if (observer !== highlightObserver) return;
-      painted.forEach(function (_, el) {
-        if (!el.isConnected) {
-          if (el === tipTarget) hideActiveTip();
-          clearPaint(el);
-        }
-      });
-      pending.forEach(function (root) { if (root.isConnected) scan(root); });
+      frame = null;
+      if (checkDetached) {
+        checkDetached = false;
+        painted.forEach(function (_, el) {
+          if (!el.isConnected) clearPaint(el);
+        });
+      }
+      pending.forEach(scan);
       pending.clear();
       var next = document.querySelector('h1');
       if (heading !== next) clearPaint(heading);
       heading = next;
       var rec = getRecord(location.pathname);
-      if (heading && rec) paint(heading, rec);
+      if (heading && rec) paint(heading, rec, before);
       else clearPaint(heading);
     }
     pending.add(document.body);
     var observer = new MutationObserver(function (changes) {
+      var needsFlush = false;
       changes.forEach(function (change) {
-        if (change.type === 'attributes') pending.add(change.target);
+        var target = change.target;
+        if (target.id === 'imdb-mme-preview') return;
+        var removed = change.removedNodes;
+        // Ignore our own writes, but notice when IMDb removes a live badge.
+        if (change.addedNodes.length === 1 && !removed.length && ownBadges.has(change.addedNodes[0])) return;
+        if (removed.length === 1 && !change.addedNodes.length && ownBadges.has(removed[0])) {
+          var record = painted.get(target);
+          if (!record || !record.badges || !record.badges.includes(removed[0]) || removed[0].parentNode === target) return;
+        }
+        needsFlush = true;
+        // Text and badge nodes cannot contain detached marked links.
+        for (var i = 0; !checkDetached && i < removed.length; i++) {
+          if (removed[i].nodeType === 1 && !ownBadges.has(removed[i])) checkDetached = true;
+        }
+        if (change.type === 'attributes' || (target.tagName === 'A' && painted.has(target))) {
+          pending.add(target);
+        } else if (waitingForText.size && change.addedNodes.length) {
+          var link = target.closest('a');
+          if (waitingForText.has(link)) pending.add(link);
+        }
         change.addedNodes.forEach(function (node) { if (node.nodeType === 1) pending.add(node); });
       });
-      if (!frame) frame = requestAnimationFrame(flush);
+      if (needsFlush) scheduleFlush();
     });
-    highlightObserver = observer;
+    // Release the old callbacks, pending nodes and index before replacing settings.
+    stopHighlight = function () {
+      observer.disconnect();
+      window.removeEventListener('popstate', scheduleFlush);
+      if (frame !== null) cancelAnimationFrame(frame);
+      pending.clear();
+    };
     flush();
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
-    window.addEventListener('popstate', function () { if (observer === highlightObserver) flush(); }, { once: true });
+    window.addEventListener('popstate', scheduleFlush);
   }
 
   function rehighlight(userId) {
@@ -1609,25 +2091,157 @@
 
 
 
-  var onListsPage = LISTS_PATH.test(location.pathname);
-  if (onListsPage) {
-    try {
-      var listsPage = readListsPage();
-      if (listsPage && listsPage.isOwner && listsPage.userId) installListsPage(listsPage);
-    } catch (err) {
-      console.error('IMDb Lists Marker', err);
+  window.addEventListener('storage', function (event) {
+    if (currentUser && event.storageArea === localStorage &&
+        event.key === storageKey(currentUser) + '-settings') syncAppearance();
+  });
+  window.addEventListener('pageshow', function (event) {
+    if (event.persisted) syncAppearance();
+  });
+
+  // Only watch for a delayed or replaced heading while visiting a lists page.
+  var listsView, startupCheck;
+  var previousListsData = new WeakSet();
+  function watchListsPage(routeId, initial) {
+    var dataNode = null, page, panel, heading, lookup;
+    var frame = null;
+
+    function removePanel() {
+      if (panel) panel.dispose();
+      panel = heading = null;
     }
+
+    function placePanel() {
+      if (!page) return;
+      if (!heading || !heading.isConnected) heading = document.querySelector('h1');
+      if (!heading) {
+        if (panel) panel.bar.remove();
+        return;
+      }
+      if (!panel) {
+        if (!document.getElementById('imdb-mme-bar')) panel = installListsPage(page, heading);
+      } else if (heading.nextElementSibling !== panel.bar) {
+        // A copied subtree contains the markup but none of the panel's listeners.
+        if (heading.nextElementSibling?.id === panel.bar.id) heading.nextElementSibling.remove();
+        heading.insertAdjacentElement('afterend', panel.bar);
+      }
+    }
+
+    function connect(owner) {
+      if (page && page.userId !== owner.userId) removePanel();
+      page = owner;
+      var userId = owner.userId;
+      if (currentUser !== userId) {
+        currentUser = userId;
+        rehighlight(userId);
+      }
+      placePanel();
+    }
+
+    function checkPage() {
+      if (lookup) lookup.abort();
+      dataNode = document.getElementById('__NEXT_DATA__')?.firstChild;
+      textObserver.disconnect();
+      if (dataNode) textObserver.observe(dataNode, { characterData: true });
+      var live;
+      try { live = readListsPage(); } catch (error) {}
+      // After in-page navigation, the bootstrap JSON can belong to a different
+      // public URL. A numeric ID alone cannot connect it to the new p. route.
+      var matches = live && (live.userId === routeId ||
+        (initial && matchesListsProfile(routeId, live.userId)));
+      if (matches && live.isOwner === true && !previousListsData.has(dataNode)) {
+        connect(live);
+        return;
+      }
+      removePanel();
+      page = null;
+      if ((matches && live.isOwner === false) || (live?.isOwner !== true && !isLoggedIn())) return;
+
+      // Next.js can keep the original page's JSON after a client-side transition.
+      // Check ownership once for this visit, without starting a list refresh.
+      lookup = new AbortController();
+      var signal = lookup.signal;
+      // A startup request can be shared only until a profile has been connected.
+      var pending = !currentUser && routeId === activeUser && startupCheck;
+      var check = pending || verifyListsRoute(routeId, signal);
+      check.then(function (owner) {
+        if (!signal.aborted) connect(owner);
+      }).catch(function () {});
+    }
+
+    function schedule() {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(function () {
+        frame = null;
+        if (dataNode !== document.getElementById('__NEXT_DATA__')?.firstChild) checkPage();
+        else placePanel();
+      });
+    }
+    function dataChanged() {
+      if (lookup) lookup.abort();
+      dataNode = null;
+      schedule();
+    }
+    var textObserver = new MutationObserver(dataChanged);
+    var observer = new MutationObserver(function () {
+      if (dataNode !== document.getElementById('__NEXT_DATA__')?.firstChild) dataChanged();
+      else if (page && (!heading?.isConnected || heading.nextElementSibling !== panel?.bar)) schedule();
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    if (initial) checkPage();
+    else schedule();
+    return {
+      routeId: routeId,
+      get userId() { return page?.userId; },
+      dispose: function () {
+        // A restored URL can still have the old owner's bootstrap data.
+        if (dataNode) previousListsData.add(dataNode);
+        observer.disconnect();
+        textObserver.disconnect();
+        if (frame !== null) cancelAnimationFrame(frame);
+        if (lookup) lookup.abort();
+        removePanel();
+      }
+    };
   }
 
-  if (currentUser) {
-    if (loadStored(currentUser)) rehighlight(currentUser);
-    return;
+  function followListsPage(initial) {
+    var routeId = LISTS_PATH.exec(location.pathname)?.[1];
+    if (routeId === listsView?.routeId) return;
+    if (listsView) listsView.dispose();
+    listsView = routeId ? watchListsPage(routeId, initial === true) : null;
   }
+
+  if (window.navigation) {
+    window.navigation.addEventListener('currententrychange', followListsPage);
+  } else {
+    ['pushState', 'replaceState'].forEach(function (method) {
+      var original = history[method];
+      history[method] = function () {
+        var result = original.apply(this, arguments);
+        followListsPage();
+        return result;
+      };
+    });
+  }
+  window.addEventListener('popstate', followListsPage);
+  window.addEventListener('pageshow', followListsPage);
+  followListsPage(true);
+  if (currentUser) return;
   if (!isLoggedIn()) return;
   var activeUser = localStorage.getItem('myMovies-active-user');
-  if (!activeUser) return;
-  if (!loadStored(activeUser)) return;
-  verifyOwner(activeUser).then(function () {
-    rehighlight(activeUser);
-  }).catch(function () {});
+  if (!activeUser || activeUser === listsView?.routeId) return;
+  // Check only for the key here. Read the latest list data once, after verification.
+  if (!Object.prototype.hasOwnProperty.call(localStorage, storageKey(activeUser))) return;
+  // This shortcut is for displaying saved badges only. Lists pages and manual
+  // refreshes keep their own ownership checks, including after navigation.
+  var viewerId = !listsView && initialViewerId();
+  if (viewerId) {
+    if (viewerId === activeUser) rehighlight(activeUser);
+    return;
+  }
+  startupCheck = verifyOwner(activeUser);
+  startupCheck.then(function () {
+    if (!currentUser) rehighlight(activeUser);
+  }).catch(function () {}).finally(function () { startupCheck = null; });
 })();
