@@ -1,5 +1,5 @@
 <h1>IMDb Lists Marker</h1>
-<p>Version 1.78 · GPL-3.0-or-later</p>
+<p>Version 1.79 · GPL-3.0-or-later</p>
 <p>See which titles and people are already in your IMDb lists. A small colored badge names each matching list. By default, IMDb keeps its original name color.</p>
 <h2>Three ways to mark a title or person</h2>
 <h3>Badge only (default)</h3><p>Leave <strong>Color name</strong> off and <strong>Show badge</strong> on. IMDb keeps its normal title color. The badge uses the chosen list color.</p><p><img src="https://raw.githubusercontent.com/kaser4/imdb-lists-marker/main/images/v1.76/badge-only.png" alt="Arrival in its original color with a gold Watchlist badge" width="710"></p>
@@ -9,7 +9,8 @@
 <h3>Hover and keyboard details</h3><p>Hover a marked name or badge, or focus a marked link with the keyboard. The tooltip shows matching lists and can show your rating and the IMDb score. Escape closes it.</p><p><img src="https://raw.githubusercontent.com/kaser4/imdb-lists-marker/main/images/v1.76/tooltip.png" alt="Hover and keyboard details screenshot" width="198"></p>
 <h2>Getting started</h2>
 <ol><li>Install the userscript with Tampermonkey or Violentmonkey.</li><li>Sign in to IMDb and open your own <strong>Your Lists</strong> page.</li><li>Open <strong>IMDb Lists Marker settings</strong> below the page heading. It starts collapsed; select the arrow to open it. You can configure lists detected on that page before loading their items.</li><li>Use <strong>Refresh all</strong> only when you want to load or update the saved membership and ratings.</li></ol>
-<p><strong>Manual refresh only.</strong> Browsing IMDb or waiting does not start a list download. You can change display settings using data already saved in the browser.</p>
+<p><strong>Manual refresh only.</strong> Browsing IMDb never refreshes saved lists or ratings. The script checks the signed-in account on the page. If IMDb shows only the sign-in status, the script may request your Lists page once to verify ownership before displaying saved badges.</p>
+<p>If IMDb returns HTTP 429 during a refresh, the script stops and keeps the last saved data. Wait before trying again manually.</p>
 <p>The script reads Watchlist, ratings, check-ins, and custom title and people lists that the signed-in account can access. Each discovered list gets its own settings row. Use More to export, import, clear saved data, or open this guide. The screenshots show the userscript running in a browser with sample data.</p>
 <h2>Display settings</h2>
 <p>The expanded panel gives each list its own color, priority, display switches, and refresh button.</p>
