@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.14
+// @version       1.79.15
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -114,6 +114,26 @@
     var at = next.textContent.indexOf('"isLoggedIn":');
     if (at === -1) return false;
     return next.textContent.slice(at, at + 20).indexOf('true') !== -1;
+  }
+
+  // Only the initial document can identify the viewer here. A profile, list
+  // owner or link on the page may belong to someone else.
+  function initialViewerId() {
+    var next = document.getElementById('__NEXT_DATA__');
+    if (next?.tagName !== 'SCRIPT' || next.type !== 'application/json') return '';
+    var raw = next.textContent;
+    if (!/"(?:loggedInUserId|currentUserId|viewer)"\s*:/.test(raw)) return '';
+    var page;
+    try { page = JSON.parse(raw)?.props?.pageProps; } catch (error) { return ''; }
+    if (page?.isLoggedIn !== true) return '';
+    var ids = [page.loggedInUserId, page.currentUserId, page.viewer?.userId, page.viewer?.id];
+    var viewerId = '';
+    for (var id of ids) {
+      if (id === undefined) continue;
+      if (typeof id !== 'string' || !/^ur\d+$/.test(id) || (viewerId && id !== viewerId)) return '';
+      viewerId = id;
+    }
+    return viewerId;
   }
 
   function readListsPage() {
@@ -1951,6 +1971,13 @@
   if (!activeUser || activeUser === listsView?.routeId) return;
   // Check only for the key here. Read the latest list data once, after verification.
   if (!Object.prototype.hasOwnProperty.call(localStorage, storageKey(activeUser))) return;
+  // This shortcut is for displaying saved badges only. Lists pages and manual
+  // refreshes keep their own ownership checks, including after navigation.
+  var viewerId = !listsView && initialViewerId();
+  if (viewerId) {
+    if (viewerId === activeUser) rehighlight(activeUser);
+    return;
+  }
   startupCheck = verifyOwner(activeUser);
   startupCheck.then(function () {
     if (!currentUser) rehighlight(activeUser);
