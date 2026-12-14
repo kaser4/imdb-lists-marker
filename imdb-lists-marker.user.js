@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79
+// @version       1.79.1
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.79';
+  var VERSION = '1.79.1';
   var HELP_URL = 'https://greasyfork.org/en/scripts/607596-imdb-lists-marker';
   var GQL = 'https://caching.graphql.imdb.com/';
   var PAGE_SIZE = 250;
@@ -105,13 +105,19 @@
     return parseInt(num, 10).toString(36);
   }
 
-  function readListsPage(page) {
-    if (!page) {
-      var next = document.getElementById('__NEXT_DATA__');
-      if (!next) return null;
-      var data = JSON.parse(next.textContent);
-      page = data && data.props && data.props.pageProps;
-    }
+  function isLoggedIn() {
+    var next = document.getElementById('__NEXT_DATA__');
+    if (!next || !next.textContent) return false;
+    var at = next.textContent.indexOf('"isLoggedIn":');
+    if (at === -1) return false;
+    return next.textContent.slice(at, at + 20).indexOf('true') !== -1;
+  }
+
+  function readListsPage() {
+    var next = document.getElementById('__NEXT_DATA__');
+    if (!next) return null;
+    var data = JSON.parse(next.textContent);
+    var page = data && data.props && data.props.pageProps;
     if (!page) return null;
     var main = page.mainColumnData || {};
     var profile = main.userProfile || {};
@@ -127,17 +133,12 @@
     return 'myMovies-' + userId;
   }
 
-  // Keep one parsed snapshot per document. Writes and cross-tab changes invalidate it.
-  var snapshot;
-
   function loadStored(userId) {
-    if (snapshot && snapshot.userId === userId) return snapshot.data;
     var raw = localStorage.getItem(storageKey(userId));
     if (!raw) return null;
     try {
       var parsed = JSON.parse(raw);
       if (!parsed || !Array.isArray(parsed.myLists)) return null;
-      snapshot = { userId: userId, data: parsed };
       return parsed;
     } catch (err) {
       return null;
@@ -152,13 +153,11 @@
       status: status,
       myLists: myLists
     }));
-    snapshot = null;
     localStorage.setItem('myMovies-active-user', userId);
   }
 
   function clearStored(userId) {
     localStorage.removeItem(storageKey(userId));
-    snapshot = null;
   }
 
   function sessionId() {
@@ -182,19 +181,13 @@
       try {
         var response = await fetch(url, Object.assign({}, options, { signal: controller.signal }));
         if (!response.ok) {
-          if (response.status === 429) {
-            var limited = new Error('IMDb rate limit (HTTP 429). Stopped. Your saved data was kept. Try again manually later.');
-            // Stop the entire refresh, including parallel discovery and fallback paths.
-            if (signal && !signal.aborted) refreshController.abort(limited);
-            throw limited;
-          }
           var error = new Error('HTTP ' + response.status);
-          error.permanent = response.status < 500;
+          error.permanent = response.status !== 429 && response.status < 500;
           throw error;
         }
         return await read(response);
       } catch (error) {
-        if (!signal || signal.aborted || attempt >= 2 || error.permanent) throw error;
+        if (attempt >= 2 || error.permanent || (signal && signal.aborted)) throw error;
       } finally {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', cancel);
@@ -717,9 +710,7 @@
   }
 
   function installPanelStyle() {
-    if (document.getElementById('imdb-mme-panel-style')) return;
     var style = document.createElement('style');
-    style.id = 'imdb-mme-panel-style';
     style.textContent = [
       '#imdb-mme-bar{--mme-gold:#edc34f;--mme-line:#3d3f43;--mme-muted:#bbbfc5;color:#f5f5f6;color-scheme:dark;',
       'box-sizing:border-box;background:#191a1c;border:1px solid #51545a;border-radius:8px;',
@@ -792,6 +783,7 @@
     var heading = document.querySelector('h1');
     if (!heading || document.getElementById('imdb-mme-bar')) return;
     var userId = page.userId;
+    currentUser = userId;
     var bar = document.createElement('details');
     bar.id = 'imdb-mme-bar';
     installPanelStyle();
@@ -827,6 +819,7 @@
       if (event.key === 'Escape') { more.open = false; summary.focus(); }
     });
     var running = false;
+    var renderedStored;
     var visibleLists;
 
     function show(message) {
@@ -849,10 +842,8 @@
       catch (error) { show(error.name === 'AbortError' ? 'Cancelled. Completed lists were saved.' : error.message); }
       finally {
         setBusy(false);
-        if (bar.isConnected && currentUser === userId) {
-          rehighlight(userId);
-          render();
-        }
+        rehighlight(userId);
+        render();
       }
     }
 
@@ -884,7 +875,7 @@
     function savePreferences(settings) {
       var clean = validSettings(settings);
       localStorage.setItem(storageKey(userId) + '-settings', JSON.stringify(clean));
-      startHighlight(loadStored(userId), clean);
+      startHighlight(renderedStored, clean);
     }
 
     function render() {
@@ -892,6 +883,7 @@
       table.replaceChildren();
       var settings = validSettings(preferences(userId));
       var stored = loadStored(userId);
+      renderedStored = stored;
       var palette = document.createElement('select');
       palette.setAttribute('aria-label', 'Color scheme');
       ['auto', 'light', 'dark'].forEach(function (value) { palette.add(new Option(value, value)); });
@@ -1044,6 +1036,7 @@
         if (stored) {
           stored.myLists.forEach(function (list) { list.color = listColor(list.name, list.type); });
           saveStored(userId, page.userName, stored.myLists, orderIndexes(stored.myLists), {});
+          renderedStored = stored;
         }
         savePreferences(backup.settings);
         render();
@@ -1072,19 +1065,14 @@
     }
 
     bar.addEventListener('toggle', function () {
-      if (bar.open && bar.isConnected) {
-        renderVisibleLists();
-        observer.observe(document.querySelector('main') || document.body, {
-          childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['href']
-        });
-      } else {
+      if (bar.open) renderVisibleLists();
+      else {
         more.open = false;
         clearTimeout(scanTimer);
-        observer.disconnect();
       }
     });
     var observer = new MutationObserver(function (changes) {
-      if (!bar.isConnected || !LISTS_PATH.test(location.pathname) || currentUser !== userId) {
+      if (!bar.isConnected || location.pathname.replace(/\/$/, '') !== '/user/' + userId + '/lists') {
         clearTimeout(scanTimer);
         observer.disconnect();
         return;
@@ -1106,11 +1094,9 @@
       clearTimeout(scanTimer);
       scanTimer = setTimeout(renderVisibleLists, 150);
     });
-    return { bar: bar, userId: userId, remove: function () {
-      clearTimeout(scanTimer);
-      observer.disconnect();
-      bar.remove();
-    } };
+    observer.observe(document.querySelector('main') || document.body, {
+      childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['href']
+    });
   }
 
   async function refreshData(page, show, resume, only) {
@@ -1197,7 +1183,6 @@
 
   function collectRatingsFast(userId, onCount) {
     var ids = {};
-    var count = 0;
     var after = null;
     var pages = 0;
     var cursors = new Set();
@@ -1229,13 +1214,13 @@
           if (!code) return;
           var mine = node.userRating && node.userRating.value;
           var imdb = title.ratingsSummary && title.ratingsSummary.aggregateRating;
-          if (!Object.prototype.hasOwnProperty.call(ids, code)) count++;
           ids[code] = { m: mine || '', i: imdb || '' };
         });
         total = conn.total || total;
-        if (onCount) onCount(count, total, ids);
+        if (onCount) onCount(Object.keys(ids).length, total, ids);
         var finished = conn.pageInfo && conn.pageInfo.hasNextPage === false;
         if (finished) {
+          var count = Object.keys(ids).length;
           return { ids: ids, total: total, done: (!total || count === total) && Object.keys(ids).every(function (code) { return ids[code].m; }) };
         }
         after = conn.pageInfo && conn.pageInfo.endCursor;
@@ -1381,7 +1366,6 @@
             color: item.color, showBadge: item.showBadge });
         });
         var result = rec.lines.length ? rec : undefined;
-        if (memo.size >= 4096) memo.clear();
         memo.set(code, result);
         return result;
       } };
@@ -1405,7 +1389,6 @@
   function clearPaint(el) {
     var record = painted.get(el);
     if (!record) return;
-    if (el === tipTarget) hideActiveTip();
     el.classList.remove('imdb-mme-mark');
     if (record.color) el.style.setProperty('--imdb-mme-color', record.color, record.priority);
     else el.style.removeProperty('--imdb-mme-color');
@@ -1417,8 +1400,7 @@
 
   function paint(el, rec) {
     var prior = painted.get(el);
-    if (prior && prior.rec === rec && prior.badges &&
-        prior.badges.every(function (chip) { return chip.parentNode === el; })) return;
+    if (prior && prior.rec === rec) return;
     clearPaint(el);
     var record = { rec: rec, color: el.style.getPropertyValue('--imdb-mme-color'),
       priority: el.style.getPropertyPriority('--imdb-mme-color') };
@@ -1435,7 +1417,6 @@
     if (el.textContent.trim()) {
       record.badges = rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
         var chip = document.createElement('span');
-        ownBadges.add(chip);
         chip.className = 'imdb-mme-badge';
         chip.textContent = line.badgeLabel;
         chip.style.setProperty('color', line.color, 'important');
@@ -1453,8 +1434,6 @@
     tip.setAttribute('role', 'tooltip');
     tip.style.cssText = [
       'position: fixed',
-      'left: 0',
-      'top: 0',
       'z-index: 100000',
       'display: none',
       'max-width: 420px',
@@ -1496,20 +1475,7 @@
     });
 
     tip.style.display = 'block';
-    tipWidth = tip.offsetWidth;
-    tipHeight = tip.offsetHeight;
     moveTip(event);
-  }
-
-  var tipWidth, tipHeight, tipPoint, tipFrame;
-
-  function queueTip(event) {
-    if (!tipTarget) return;
-    tipPoint = { clientX: event.clientX, clientY: event.clientY };
-    if (!tipFrame) tipFrame = requestAnimationFrame(function () {
-      tipFrame = 0;
-      if (tipTarget) moveTip(tipPoint);
-    });
   }
 
   function moveTip(event) {
@@ -1517,20 +1483,19 @@
     if (!tip || tip.style.display === 'none') return;
     var x = event.clientX + 16;
     var y = event.clientY + 18;
-    if (x + tipWidth > window.innerWidth - 8) x = Math.max(8, event.clientX - tipWidth - 12);
-    if (y + tipHeight > window.innerHeight - 8) y = Math.max(8, event.clientY - tipHeight - 12);
-    tip.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)';
+    if (x + tip.offsetWidth > window.innerWidth - 8) x = Math.max(8, event.clientX - tip.offsetWidth - 12);
+    if (y + tip.offsetHeight > window.innerHeight - 8) y = Math.max(8, event.clientY - tip.offsetHeight - 12);
+    tip.style.left = x + 'px';
+    tip.style.top = y + 'px';
   }
 
   function hideTip() {
-    if (tipFrame) cancelAnimationFrame(tipFrame);
-    tipFrame = 0;
     var tip = document.getElementById('imdb-mme-tip');
     if (tip) tip.style.display = 'none';
   }
 
   var tipTarget;
-  var ownBadges = new WeakSet();
+  var highlightObserver;
   var initialized = false;
   var currentUser = '';
 
@@ -1566,7 +1531,7 @@
       var el = event.target.closest && event.target.closest('.imdb-mme-mark');
       if (painted.has(el) && el !== tipTarget) openTip(el, event);
     });
-    document.addEventListener('mousemove', queueTip, { passive: true });
+    document.addEventListener('mousemove', function (event) { if (tipTarget) moveTip(event); });
     document.addEventListener('mouseout', function (event) {
       if (tipTarget && !tipTarget.contains(event.relatedTarget)) hideActiveTip();
     });
@@ -1579,231 +1544,90 @@
     document.addEventListener('keydown', function (event) { if (event.key === 'Escape') hideActiveTip(); });
   }
 
-  var linkSelector = 'a[href*="/title/tt"],a[href*="/name/nm"],a[href^="title/tt"],a[href^="name/nm"],a[href^="tt"],a[href^="nm"]';
-  var maps, heading, panel;
-  var roots = new Set();
-  var links = new Set();
-  var removed = new Set();
-  var frame = 0;
-  var path = '';
-  var pageDirty = true;
-  var headingDirty = true;
-
-  function schedule() {
-    if (!frame) frame = requestAnimationFrame(flush);
-  }
-
-  function getRecord(pathname) {
-    var title = TITLE_PATH.exec(pathname);
-    var person = !title && NAME_PATH.exec(pathname);
-    if (title) return maps[TITLES].get(encodePathNumber(title[1]));
-    if (person) return maps[PEOPLE].get(encodePathNumber(person[1]));
-  }
-
   function startHighlight(stored, settings) {
+    if (highlightObserver) highlightObserver.disconnect();
     hideActiveTip();
     painted.forEach(function (_, el) { clearPaint(el); });
-    roots.clear();
-    links.clear();
-    removed.clear();
-    maps = null;
     if (!stored) return;
     initializeHighlight();
-    maps = buildIndex(stored, settings);
-    headingDirty = true;
-    roots.add(document.body);
-    schedule();
-  }
-
-  function rehighlight(userId) {
-    if (currentUser === userId) startHighlight(loadStored(userId), preferences(userId));
-  }
-
-  function scan(root) {
-    if (!root.isConnected) return;
-    for (var p = root.parentElement; p; p = p.parentElement) {
-      if (roots.has(p)) return;
+    var maps = buildIndex(stored, settings);
+    var heading;
+    var pending = new Set();
+    var frame;
+    function getRecord(path) {
+      var title = TITLE_PATH.exec(path);
+      var person = !title && NAME_PATH.exec(path);
+      if (title) return maps[TITLES].get(encodePathNumber(title[1]));
+      if (person) return maps[PEOPLE].get(encodePathNumber(person[1]));
     }
-    if (root.tagName === 'A') links.add(root);
-    if (root.childElementCount) root.querySelectorAll(linkSelector).forEach(function (el) { links.add(el); });
-  }
-
-  function forget(root) {
-    if (root.isConnected) return;
-    clearPaint(root);
-    if (root.childElementCount) root.querySelectorAll('.imdb-mme-mark').forEach(clearPaint);
-  }
-
-  function flush() {
-    if (pageDirty || path !== location.pathname) syncPage();
-    frame = 0;
-    if (headingDirty) {
-      headingDirty = false;
+    function anchor(el) {
+      var rec = el.origin === location.origin && getRecord(el.pathname);
+      if (rec) paint(el, rec);
+      else clearPaint(el);
+    }
+    function scan(root) {
+      if (root.tagName === 'A') anchor(root);
+      root.querySelectorAll('a[href]').forEach(anchor);
+    }
+    function flush() {
+      frame = 0;
+      if (observer !== highlightObserver) return;
+      painted.forEach(function (_, el) {
+        if (!el.isConnected) {
+          if (el === tipTarget) hideActiveTip();
+          clearPaint(el);
+        }
+      });
+      pending.forEach(function (root) { if (root.isConnected) scan(root); });
+      pending.clear();
       var next = document.querySelector('h1');
       if (heading !== next) clearPaint(heading);
       heading = next;
-      syncPanel();
-      var rec = maps && heading && getRecord(location.pathname);
-      if (rec) paint(heading, rec);
+      var rec = getRecord(location.pathname);
+      if (heading && rec) paint(heading, rec);
       else clearPaint(heading);
     }
-    if (!maps) return;
-    removed.forEach(forget);
-    removed.clear();
-    var started = performance.now();
-    roots.forEach(scan);
-    roots.clear();
-    var count = 0;
-    for (var el of links) {
-      links.delete(el);
-      var match = el.isConnected && el.origin === location.origin && getRecord(el.pathname);
-      if (match) paint(el, match);
-      else clearPaint(el);
-      // Let the browser handle input and paint between batches on crowded pages.
-      if (++count % 32 === 0 && performance.now() - started >= 5) break;
-    }
-    if (links.size) schedule();
-  }
-
-  function pageChanged() {
-    pageDirty = true;
-    schedule();
-  }
-
-  function observeChanges(changes) {
-    if (path !== location.pathname || (navigationMenu && !navigationMenu.isConnected)) pageChanged();
-    for (var change of changes) {
-      var target = change.target;
-      if (change.addedNodes.length === 1 && !change.removedNodes.length && ownBadges.has(change.addedNodes[0])) continue;
-      if (target.id === '__NEXT_DATA__') { pageChanged(); continue; }
-      if (target.id === 'imdb-mme-tip' || (panel && panel.bar.contains(target))) continue;
-      if (change.type === 'attributes') {
-        if (navigationMenu && navigationMenu.contains(target) && /\/user\/ur\d+/.test(target.pathname || '')) pageChanged();
-        if (maps && target.tagName === 'A') links.add(target);
-        continue;
-      }
-      var record = painted.get(target);
-      if (record && (!record.badges || record.badges.some(function (chip) { return chip.parentNode !== target; }))) {
-        if (target === heading) headingDirty = true;
-        else links.add(target);
-      }
-      for (var node of change.addedNodes) {
-        if (node.nodeType !== 1 || ownBadges.has(node) || node.id === 'imdb-mme-tip' || node.id === 'imdb-mme-bar') continue;
-        if (node.id === '__NEXT_DATA__') { pageChanged(); continue; }
-        if (node.id === 'imdbHeader' || (navigationMenu && navigationMenu.contains(node) &&
-            (node.matches('a[href*="/user/ur"]') || (node.childElementCount && node.querySelector('a[href*="/user/ur"]'))))) {
-          pageChanged();
-        }
-        if (node.tagName === 'H1' || (!heading && node.childElementCount && node.querySelector('h1'))) {
-          headingDirty = true;
-          if (LISTS_PATH.test(location.pathname)) pageDirty = true;
-        }
-        if (maps && (node.tagName === 'A' || node.childElementCount)) roots.add(node);
-      }
-      if (maps && painted.size) {
-        for (var old of change.removedNodes) {
-          if (old.nodeType === 1 && !ownBadges.has(old) && (painted.has(old) || old.childElementCount)) removed.add(old);
-        }
-      }
-    }
-    if ((heading && !heading.isConnected) || (panel && !panel.bar.isConnected)) {
-      headingDirty = true;
-      if (LISTS_PATH.test(location.pathname)) pageDirty = true;
-    }
-    if (pageDirty || headingDirty || roots.size || links.size || removed.size) schedule();
-  }
-
-  // Only trust explicit viewer fields and account navigation. A profile on the
-  // page (or the owner of a public list) need not be the signed-in viewer.
-  function viewerOnPage() {
-    var next = document.getElementById('__NEXT_DATA__');
-    var raw = next && next.textContent || '';
-    var listsPage = LISTS_PATH.test(location.pathname);
-    var page, owner;
-    if (listsPage || /"(?:loggedInUserId|currentUserId|viewer)"\s*:/.test(raw)) {
-      try {
-        page = JSON.parse(raw).props.pageProps;
-        if (listsPage && page) owner = readListsPage(page);
-      } catch (error) {}
-    }
-    navigationMenu = document.getElementById('imdbHeader') || document.querySelector('[data-testid="navbar"],[data-testid="nav-user-menu"]');
-    var logged = /"isLoggedIn"\s*:\s*(true|false)/.exec(raw);
-    if ((page && page.isLoggedIn === false) || (logged && logged[1] === 'false')) return null;
-    var candidates = new Set();
-    function add(id) { if (/^ur\d+$/.test(id)) candidates.add(id); }
-    if (owner && owner.isOwner) add(owner.userId);
-    if (page) {
-      add(page.loggedInUserId);
-      add(page.currentUserId);
-      if (page.viewer) add(page.viewer.userId || page.viewer.id);
-    }
-    if (navigationMenu) navigationMenu.querySelectorAll('a[href*="/user/ur"]').forEach(function (link) {
-      if (link.origin !== location.origin) return;
-      var match = /^\/user\/(ur\d+)(?:\/(?:lists|watchlist|ratings|checkins))?\/?$/.exec(link.pathname);
-      if (match && (/[?&]ref_=nv_usr_(?:prof|lst|rt|wl)(?:_|&|$)/.test(link.search) ||
-          /^nav-link-your(?:Profile|Lists|Ratings|Watchlist)$/i.test(link.dataset.testid || ''))) add(match[1]);
+    pending.add(document.body);
+    var observer = new MutationObserver(function (changes) {
+      changes.forEach(function (change) {
+        if (change.type === 'attributes') pending.add(change.target);
+        change.addedNodes.forEach(function (node) { if (node.nodeType === 1) pending.add(node); });
+      });
+      if (!frame) frame = requestAnimationFrame(flush);
     });
-    if (candidates.size > 1 || (!candidates.size && !logged)) return null;
-    return { userId: candidates.values().next().value || '', owner: owner };
+    highlightObserver = observer;
+    flush();
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
+    window.addEventListener('popstate', function () { if (observer === highlightObserver) flush(); }, { once: true });
   }
 
-  var ownerInfo, navigationMenu;
-  var checkedUser = '';
-  var verifiedUser = '';
-
-  function syncPanel() {
-    var mine = currentUser && (location.pathname.replace(/\/$/, '') === '/user/' + currentUser + '/lists' ||
-      (/^\/user\/me\/lists\/?$/.test(location.pathname) && ownerInfo && ownerInfo.isOwner && ownerInfo.userId === currentUser));
-    if (panel && (!mine || panel.userId !== currentUser || !panel.bar.isConnected || !heading)) {
-      if (refreshController) refreshController.abort(new DOMException('Left the lists page', 'AbortError'));
-      panel.remove();
-      panel = null;
-    }
-    if (mine && heading && !panel) {
-      var info = ownerInfo && ownerInfo.isOwner && ownerInfo.userId === currentUser ? ownerInfo :
-        { userId: currentUser, userName: (loadStored(currentUser) || {}).userName || '' };
-      panel = installListsPage(info);
-    }
-  }
-
-  function syncPage() {
-    pageDirty = false;
-    path = location.pathname;
-    headingDirty = true;
-    var viewer = viewerOnPage();
-    ownerInfo = viewer && viewer.owner;
-    var userId = viewer && viewer.userId || '';
-    if (!viewer || (userId && userId !== verifiedUser)) verifiedUser = '';
-    if (viewer && !userId) {
-      var active = localStorage.getItem('myMovies-active-user');
-      if (active && active === verifiedUser) userId = active;
-      else if (/^ur\d+$/.test(active) && active !== checkedUser &&
-          Object.prototype.hasOwnProperty.call(localStorage, storageKey(active))) {
-        // Older pages may expose only the sign-in flag. Check once per document.
-        checkedUser = active;
-        verifyOwner(active).then(function () {
-          if (checkedUser === active && localStorage.getItem('myMovies-active-user') === active) {
-            verifiedUser = active;
-            pageChanged();
-          }
-        }).catch(function () {});
-      }
-    }
-    if (userId === currentUser) return;
-    if (refreshController) refreshController.abort(new DOMException('Account changed', 'AbortError'));
+  function rehighlight(userId) {
+    if (currentUser && currentUser !== userId) return;
     currentUser = userId;
-    if (snapshot && snapshot.userId !== userId) snapshot = null;
-    startHighlight(userId && loadStored(userId), userId && preferences(userId));
+    startHighlight(loadStored(userId), preferences(userId));
   }
 
-  window.addEventListener('storage', function (event) {
-    if (!event.key || (snapshot && event.key === storageKey(snapshot.userId))) snapshot = null;
-  });
-  window.addEventListener('popstate', pageChanged);
-  window.addEventListener('pageshow', function (event) { if (event.persisted) pageChanged(); });
-  if (window.navigation) window.navigation.addEventListener('currententrychange', pageChanged);
-  new MutationObserver(observeChanges).observe(document.documentElement, {
-    childList: true, subtree: true, attributes: true, attributeFilter: ['href']
-  });
-  schedule();
+
+
+  var onListsPage = LISTS_PATH.test(location.pathname);
+  if (onListsPage) {
+    try {
+      var listsPage = readListsPage();
+      if (listsPage && listsPage.isOwner && listsPage.userId) installListsPage(listsPage);
+    } catch (err) {
+      console.error('IMDb Lists Marker', err);
+    }
+  }
+
+  if (currentUser) {
+    if (loadStored(currentUser)) rehighlight(currentUser);
+    return;
+  }
+  if (!isLoggedIn()) return;
+  var activeUser = localStorage.getItem('myMovies-active-user');
+  if (!activeUser) return;
+  if (!loadStored(activeUser)) return;
+  verifyOwner(activeUser).then(function () {
+    rehighlight(activeUser);
+  }).catch(function () {});
 })();
