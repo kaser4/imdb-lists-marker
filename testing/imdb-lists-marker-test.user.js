@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.5
+// @version       1.79.6
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -1380,6 +1380,7 @@
   }
 
   var painted = new Map();
+  var ownBadges = new WeakSet();
 
   function paletteColor(color, scheme) {
     var dark = scheme === 'dark' || (scheme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
@@ -1419,6 +1420,7 @@
     if (el.textContent.trim()) {
       record.badges = rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
         var chip = document.createElement('span');
+        ownBadges.add(chip);
         chip.className = 'imdb-mme-badge';
         chip.textContent = line.badgeLabel;
         chip.style.setProperty('color', line.color, 'important');
@@ -1591,11 +1593,16 @@
     }
     pending.add(document.body);
     var observer = new MutationObserver(function (changes) {
+      var needsFlush = false;
       changes.forEach(function (change) {
+        // A badge is inserted or removed on its own. Keep other records in the same batch.
+        if (change.addedNodes.length + change.removedNodes.length === 1 &&
+            ownBadges.has(change.addedNodes[0] || change.removedNodes[0])) return;
+        needsFlush = true;
         if (change.type === 'attributes') pending.add(change.target);
         change.addedNodes.forEach(function (node) { if (node.nodeType === 1) pending.add(node); });
       });
-      if (!frame) frame = requestAnimationFrame(flush);
+      if (needsFlush && !frame) frame = requestAnimationFrame(flush);
     });
     highlightObserver = observer;
     flush();
