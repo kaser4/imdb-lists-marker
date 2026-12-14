@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.11
+// @version       1.79.12
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -1413,6 +1413,7 @@
 
   var painted = new Map();
   var ownBadges = new WeakSet();
+  var waitingForText = new Set();
 
   function paletteColor(color, scheme) {
     var dark = scheme === 'dark' || (scheme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
@@ -1424,6 +1425,7 @@
   function clearPaint(el) {
     var record = painted.get(el);
     if (!record) return;
+    waitingForText.delete(el);
     if (el === tipTarget) hideActiveTip();
     el.classList.remove('imdb-mme-mark');
     if (record.color) el.style.setProperty('--imdb-mme-color', record.color, record.priority);
@@ -1437,7 +1439,10 @@
   function paint(el, rec) {
     var prior = painted.get(el);
     // A visible badge may outlive the cached result that created it.
-    if (prior && prior.rec.type === rec.type && prior.rec.code === rec.code) return;
+    if (prior && prior.rec.type === rec.type && prior.rec.code === rec.code) {
+      ensureBadges(el, prior);
+      return;
+    }
     clearPaint(el);
     var record = { rec: rec, color: el.style.getPropertyValue('--imdb-mme-color'),
       priority: el.style.getPropertyPriority('--imdb-mme-color') };
@@ -1451,8 +1456,35 @@
       el.tabIndex = 0;
       record.tab = true;
     }
+    ensureBadges(el, record);
+  }
+
+  function ensureBadges(el, record) {
+    var badges = record.badges;
+    if (badges) {
+      if (waitingForText.size) waitingForText.delete(el);
+      if (badges.every(function (chip) { return chip.parentNode === el; })) return;
+      // Replacing innerHTML can leave copies of the original badges.
+      for (var i = el.children.length - 1; i >= 0; i--) {
+        var child = el.children[i];
+        if (child.classList.contains('imdb-mme-badge') && !ownBadges.has(child)) {
+          ownBadges.add(child);
+          child.remove();
+        }
+      }
+      if (!el.textContent.trim()) {
+        // A replacement label may be filled inside a nested span on a later frame.
+        if (el.tagName === 'A') waitingForText.add(el);
+        return;
+      }
+      // Reattach only missing badges, preserving their colors and priority.
+      for (var j = badges.length - 1; j >= 0; j--) {
+        if (badges[j].parentNode !== el) el.insertBefore(badges[j], badges[j + 1] || null);
+      }
+      return;
+    }
     if (el.textContent.trim()) {
-      record.badges = rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
+      record.badges = record.rec.lines.filter(function (line) { return line.showBadge; }).map(function (line) {
         var chip = document.createElement('span');
         ownBadges.add(chip);
         chip.className = 'imdb-mme-badge';
@@ -1686,9 +1718,9 @@
           if (pending.has(parent)) return;
         }
       }
-      if (root.tagName === 'A') anchor(root);
       // Include marked links whose href was removed during the same batch.
       if (root.childElementCount) root.querySelectorAll('a[href], a.imdb-mme-mark').forEach(anchor);
+      if (root.tagName === 'A') anchor(root);
     }
     function scheduleFlush() {
       if (frame === null) frame = requestAnimationFrame(flush);
@@ -1714,12 +1746,25 @@
     var observer = new MutationObserver(function (changes) {
       var needsFlush = false;
       changes.forEach(function (change) {
-        // A badge is inserted or removed on its own. Keep other records in the same batch.
-        if (change.addedNodes.length + change.removedNodes.length === 1 &&
-            ownBadges.has(change.addedNodes[0] || change.removedNodes[0])) return;
+        var target = change.target;
+        var removed = change.removedNodes;
+        // Ignore our own writes, but notice when IMDb removes a live badge.
+        if (change.addedNodes.length === 1 && !removed.length && ownBadges.has(change.addedNodes[0])) return;
+        if (removed.length === 1 && !change.addedNodes.length && ownBadges.has(removed[0])) {
+          var record = painted.get(target);
+          if (!record || !record.badges || !record.badges.includes(removed[0]) || removed[0].parentNode === target) return;
+        }
         needsFlush = true;
-        if (change.removedNodes.length) checkDetached = true;
-        if (change.type === 'attributes') pending.add(change.target);
+        // Text and badge nodes cannot contain detached marked links.
+        for (var i = 0; !checkDetached && i < removed.length; i++) {
+          if (removed[i].nodeType === 1 && !ownBadges.has(removed[i])) checkDetached = true;
+        }
+        if (change.type === 'attributes' || (target.tagName === 'A' && painted.has(target))) {
+          pending.add(target);
+        } else if (waitingForText.size && change.addedNodes.length) {
+          var link = target.closest('a');
+          if (waitingForText.has(link)) pending.add(link);
+        }
         change.addedNodes.forEach(function (node) { if (node.nodeType === 1) pending.add(node); });
       });
       if (needsFlush) scheduleFlush();
