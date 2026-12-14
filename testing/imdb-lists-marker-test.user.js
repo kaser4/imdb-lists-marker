@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.20
+// @version       1.79.21
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -905,6 +905,7 @@
     var saveState = document.createElement('span');
     saveState.className = 'mme-save-state';
     saveState.setAttribute('role', 'status');
+    var reset = makeButton('Reset appearance', 'Preview the default appearance for all lists in this account', resetAppearance);
     var discard = makeButton('Discard', 'Discard unsaved appearance changes', function () {
       edits.clear();
       syncControls(preferences(userId));
@@ -913,7 +914,10 @@
     save.className = 'mme-save';
     var previewActions = document.createElement('div');
     previewActions.className = 'mme-preview-actions';
-    previewActions.append(discard, save);
+    var saveActions = document.createElement('div');
+    saveActions.className = 'mme-actions';
+    saveActions.append(discard, save);
+    previewActions.append(reset, saveActions);
     previewHead.append(previewTitle, saveState, previewActions);
     var preview = document.createElement('div');
     preview.id = 'imdb-mme-preview';
@@ -946,6 +950,9 @@
     var visibleLists;
     // Keep only unsaved fields in this panel, including across list re-renders.
     var edits = new Map();
+    var defaults = validSettings();
+    var globalKeys = ['palette', 'badgeSize', 'badgePosition'];
+    var listDefaults = { color: undefined, rank: null, colorName: false, badge: true };
 
     function showUsage() {
       var bytes = sizes[dataKey] + sizes[settingsKey] + sizes[refreshedKey];
@@ -1027,11 +1034,34 @@
       return clean;
     }
 
+    function hasListOverrides(item) {
+      return item.color != null || item.rank != null || item.colorName === true || item.badge === false;
+    }
+
+    function resetAppearance() {
+      if (!bar.isConnected || currentUser !== userId) return;
+      var saved = validSettings(preferences(userId, sizes));
+      edits.clear();
+      // Stage only customized fields. An unrelated edit from another tab can still merge.
+      function restore(id, item, initial, key) {
+        if (item[key] !== initial[key]) {
+          edits.set(id + '.' + key, { id: id, key: key, value: initial[key], reset: true });
+        }
+      }
+      globalKeys.forEach(function (key) { restore('', saved, defaults, key); });
+      var listKeys = Object.keys(listDefaults);
+      Object.keys(saved.lists).forEach(function (id) {
+        listKeys.forEach(function (key) { restore(id, saved.lists[id], listDefaults, key); });
+      });
+      syncControls(saved);
+    }
+
     function withEdits(saved) {
       var draft = validSettings(saved);
       edits.forEach(function (edit) {
         var target = edit.id ? (draft.lists[edit.id] ||= {}) : draft;
         target[edit.key] = edit.value;
+        if (edit.id && edit.reset && !hasListOverrides(target)) delete draft.lists[edit.id];
       });
       return draft;
     }
@@ -1080,6 +1110,8 @@
         var message = edits.size ? 'Unsaved changes' : '';
         if (saveState.textContent !== message) saveState.textContent = message;
         if (!sameSize) {
+          reset.disabled = !globalKeys.some(function (key) { return settings[key] !== defaults[key]; }) &&
+            !Object.values(settings.lists).some(hasListOverrides);
           // Match Save changes, including defaults for newly edited lists.
           projectedBytes = edits.size ? entryBytes(settingsKey, JSON.stringify(validSettings(withEdits(saved)))) : null;
           showUsage();
@@ -1115,7 +1147,7 @@
         var field = id + '.' + key;
         var original = id ? saved.lists[id]?.[key] ?? fallback : saved[key];
         // Dragging the color picker replaces one fixed-length hex color with another.
-        var sameSize = key === 'color' && edits.has(field) && value !== original;
+        var sameSize = key === 'color' && edits.get(field)?.value != null && value != null && value !== original;
         if (value === original) edits.delete(field);
         else edits.set(field, { id: id, key: key, value: value });
         var target = id ? settings.lists[id] : settings;
