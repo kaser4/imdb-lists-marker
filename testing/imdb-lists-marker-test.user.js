@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.7
+// @version       1.79.8
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -1392,6 +1392,7 @@
   function clearPaint(el) {
     var record = painted.get(el);
     if (!record) return;
+    if (el === tipTarget) hideActiveTip();
     el.classList.remove('imdb-mme-mark');
     if (record.color) el.style.setProperty('--imdb-mme-color', record.color, record.priority);
     else el.style.removeProperty('--imdb-mme-color');
@@ -1430,6 +1431,9 @@
     }
   }
 
+  var activeTip;
+  var tipFrame = null;
+
   function ensureTip() {
     var tip = document.getElementById('imdb-mme-tip');
     if (tip) return tip;
@@ -1438,9 +1442,12 @@
     tip.setAttribute('role', 'tooltip');
     tip.style.cssText = [
       'position: fixed',
+      'top: 0',
+      'left: 0',
       'z-index: 100000',
       'display: none',
-      'max-width: 420px',
+      'max-width: min(420px, calc(100% - 36px))',
+      'overflow-wrap: anywhere',
       'padding: 6px 10px',
       'background: #333',
       'color: #fff',
@@ -1479,23 +1486,54 @@
     });
 
     tip.style.display = 'block';
-    moveTip(event);
+    activeTip = { element: tip, x: event.clientX, y: event.clientY };
+    moveTip();
+    document.addEventListener('mousemove', queueTipMove, { passive: true });
+    window.addEventListener('resize', queueTipMove);
   }
 
-  function moveTip(event) {
-    var tip = document.getElementById('imdb-mme-tip');
-    if (!tip || tip.style.display === 'none') return;
-    var x = event.clientX + 16;
-    var y = event.clientY + 18;
-    if (x + tip.offsetWidth > window.innerWidth - 8) x = Math.max(8, event.clientX - tip.offsetWidth - 12);
-    if (y + tip.offsetHeight > window.innerHeight - 8) y = Math.max(8, event.clientY - tip.offsetHeight - 12);
-    tip.style.left = x + 'px';
-    tip.style.top = y + 'px';
+  function queueTipMove(event) {
+    if (!activeTip) return;
+    if (event.type === 'resize') activeTip.bounds = null;
+    else {
+      activeTip.x = event.clientX;
+      activeTip.y = event.clientY;
+    }
+    // Use just the latest pointer position for the next browser frame.
+    if (tipFrame === null) tipFrame = requestAnimationFrame(function () {
+      tipFrame = null;
+      moveTip();
+    });
+  }
+
+  function moveTip() {
+    var tip = activeTip;
+    if (!tip) return;
+    if (!tip.bounds) {
+      var viewport = document.documentElement;
+      tip.bounds = {
+        width: tip.element.offsetWidth, height: tip.element.offsetHeight,
+        right: viewport.clientWidth - 8, bottom: viewport.clientHeight - 8
+      };
+    }
+    var box = tip.bounds;
+    var x = tip.x + 16;
+    var y = tip.y + 18;
+    if (x + box.width > box.right) x = tip.x - box.width - 12;
+    if (y + box.height > box.bottom) y = tip.y - box.height - 12;
+    x = Math.max(8, Math.min(x, box.right - box.width));
+    y = Math.max(8, Math.min(y, box.bottom - box.height));
+    tip.element.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)';
   }
 
   function hideTip() {
-    var tip = document.getElementById('imdb-mme-tip');
-    if (tip) tip.style.display = 'none';
+    if (!activeTip) return;
+    document.removeEventListener('mousemove', queueTipMove);
+    window.removeEventListener('resize', queueTipMove);
+    if (tipFrame !== null) cancelAnimationFrame(tipFrame);
+    tipFrame = null;
+    activeTip.element.style.display = 'none';
+    activeTip = null;
   }
 
   var tipTarget;
@@ -1535,7 +1573,6 @@
       var el = event.target.closest && event.target.closest('.imdb-mme-mark');
       if (painted.has(el) && el !== tipTarget) openTip(el, event);
     });
-    document.addEventListener('mousemove', function (event) { if (tipTarget) moveTip(event); });
     document.addEventListener('mouseout', function (event) {
       if (tipTarget && !tipTarget.contains(event.relatedTarget)) hideActiveTip();
     });
@@ -1588,10 +1625,7 @@
       if (checkDetached) {
         checkDetached = false;
         painted.forEach(function (_, el) {
-          if (!el.isConnected) {
-            if (el === tipTarget) hideActiveTip();
-            clearPaint(el);
-          }
+          if (!el.isConnected) clearPaint(el);
         });
       }
       pending.forEach(scan);
