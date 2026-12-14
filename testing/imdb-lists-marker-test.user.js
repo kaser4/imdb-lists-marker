@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.79.4
+// @version       1.79.5
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -1628,7 +1628,8 @@
   if (!isLoggedIn()) return;
   var activeUser = localStorage.getItem('myMovies-active-user');
   if (!activeUser) return;
-  if (!loadStored(activeUser)) return;
+  // Check only for the key here. Read the latest list data once, after verification.
+  if (!Object.prototype.hasOwnProperty.call(localStorage, storageKey(activeUser))) return;
   verifyOwner(activeUser).then(function () {
     rehighlight(activeUser);
   }).catch(function () {});
