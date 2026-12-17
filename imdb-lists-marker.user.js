@@ -5,7 +5,7 @@
 // @homepageURL   https://greasyfork.org/en/scripts/607596-imdb-lists-marker
 // @copyright     2008-2024, Ricardo Mendonca Ferreira
 // @license       GPL-3.0-or-later
-// @version       1.80
+// @version       1.81
 // @match         https://*.imdb.com/*
 // @exclude       https://*.imdb.com/images/*
 // @grant         none
@@ -20,7 +20,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.80';
+  var VERSION = '1.81';
   var HELP_URL = 'https://greasyfork.org/en/scripts/607596-imdb-lists-marker';
   var GQL = 'https://caching.graphql.imdb.com/';
   var PAGE_SIZE = 250;
@@ -1677,6 +1677,8 @@
   var painted = new Map();
   var ownBadges = new WeakSet();
   var waitingForText = new Set();
+  var TRENDING_ROW = '[data-testid="india-upcoming-trending-titles-section"] [data-testid="trending-titles-item"]';
+  var TRENDING_NAME = '[data-testid="item-title-name-with-percentage"]';
 
   function darkPalette(scheme) {
     return scheme === 'dark' || (scheme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
@@ -1718,38 +1720,40 @@
     waitingForText.delete(el);
     if (el === tipTarget) hideActiveTip();
     el.classList.remove('imdb-mme-mark');
-    if (record.color) el.style.setProperty('--imdb-mme-color', record.color, record.priority);
-    else el.style.removeProperty('--imdb-mme-color');
+    var label = record.label;
+    if (record.color) label.style.setProperty('--imdb-mme-color', record.color, record.priority);
+    else label.style.removeProperty('--imdb-mme-color');
     if (record.badges) record.badges.forEach(function (badge) { badge.remove(); });
-    el.classList.remove('imdb-mme-colored');
+    label.classList.remove('imdb-mme-colored');
     if (record.tab) el.removeAttribute('tabindex');
     painted.delete(el);
   }
 
-  function paint(el, rec, before) {
+  function paint(el, rec, before, label = el) {
     var prior = painted.get(el);
     // A visible badge may outlive the cached result that created it.
-    if (prior && prior.rec.type === rec.type && prior.rec.code === rec.code) {
-      ensureBadges(el, prior, before);
+    if (prior && prior.label === label && prior.rec.type === rec.type && prior.rec.code === rec.code) {
+      ensureBadges(prior, before);
       return;
     }
     clearPaint(el);
-    var record = { rec: rec, color: el.style.getPropertyValue('--imdb-mme-color'),
-      priority: el.style.getPropertyPriority('--imdb-mme-color') };
+    var record = { rec: rec, label: label, color: label.style.getPropertyValue('--imdb-mme-color'),
+      priority: label.style.getPropertyPriority('--imdb-mme-color') };
     painted.set(el, record);
     el.classList.add('imdb-mme-mark');
     if (rec.color) {
-      el.classList.add('imdb-mme-colored');
-      el.style.setProperty('--imdb-mme-color', rec.color);
+      label.classList.add('imdb-mme-colored');
+      label.style.setProperty('--imdb-mme-color', rec.color);
     }
     if (el.tagName === 'H1' && !el.hasAttribute('tabindex')) {
       el.tabIndex = 0;
       record.tab = true;
     }
-    ensureBadges(el, record, before);
+    ensureBadges(record, before);
   }
 
-  function ensureBadges(el, record, before) {
+  function ensureBadges(record, before) {
+    var el = record.label;
     var badges = record.badges;
     if (badges) {
       if (waitingForText.size) waitingForText.delete(el);
@@ -1927,7 +1931,8 @@
     initialized = true;
     var style = document.createElement('style');
     style.textContent = '.imdb-mme-colored, h1.imdb-mme-colored > span:not(.imdb-mme-badge) {color:var(--imdb-mme-color)!important;font-weight:700!important}' +
-      '.imdb-mme-badge{' + BADGE_CSS + '}';
+      '.imdb-mme-badge{' + BADGE_CSS + '}' +
+      TRENDING_ROW + ' ' + TRENDING_NAME + ' > .imdb-mme-badge{line-height:1.3;max-width:calc(100% - .45em);box-sizing:border-box;overflow-wrap:anywhere}';
     document.head.appendChild(style);
     document.addEventListener('mouseover', function (event) {
       var el = event.target.closest && event.target.closest('.imdb-mme-mark');
@@ -1968,7 +1973,7 @@
       if ((moved || previous.badgeSize !== next.badgeSize) && (previous.palette || 'auto') === (next.palette || 'auto') &&
           JSON.stringify(previous.lists || {}) === JSON.stringify(next.lists || {})) {
         if (moved) painted.forEach(function (record, el) {
-          if (record.badges?.length && el.isConnected) ensureBadges(el, record, before);
+          if (record.badges?.length && el.isConnected) ensureBadges(record, before);
         });
         return;
       }
@@ -1980,10 +1985,10 @@
       }
       // For color changes keep the existing nodes, hover state and observer.
       maps = updated;
-      painted.forEach(function (record, el) {
+      painted.forEach(function (record) {
         var prior = record.rec;
         var rec = maps[prior.type].get(prior.code);
-        if (rec.color !== prior.color) el.style.setProperty('--imdb-mme-color', rec.color);
+        if (rec.color !== prior.color) record.label.style.setProperty('--imdb-mme-color', rec.color);
         if (record.badges && record.badges.length) {
           var badgeIndex = 0;
           rec.lines.forEach(function (line, index) {
@@ -1993,7 +1998,7 @@
           });
         }
         record.rec = rec;
-        if (moved && record.badges?.length) ensureBadges(el, record, before);
+        if (moved && record.badges?.length) ensureBadges(record, before);
       });
     };
     var heading;
@@ -2006,10 +2011,19 @@
       if (title) return maps[TITLES].get(encodePathNumber(title[1]));
       if (person) return maps[PEOPLE].get(encodePathNumber(person[1]));
     }
+    var hasTrendingRows = false;
     function anchor(el) {
       var rec = el.origin === location.origin && getRecord(el.pathname);
-      if (rec) paint(el, rec, before);
-      else clearPaint(el);
+      if (!rec) return clearPaint(el);
+      // The icon link covers the entire row, but the visible name is outside it.
+      // Keep hover and focus on the link and render only inside that row's name.
+      if (rec.type === TITLES && el.classList.contains('ipc-metadata-list-item__icon-link') &&
+          el.parentElement?.matches(TRENDING_ROW)) {
+        hasTrendingRows = true;
+        var label = el.parentElement.querySelector(TRENDING_NAME);
+        if (label) return paint(el, rec, before, label);
+      }
+      paint(el, rec, before);
     }
     function scan(root) {
       if (!root.isConnected) return;
@@ -2052,10 +2066,14 @@
         var removed = change.removedNodes;
         // Ignore our own writes, but notice when IMDb removes a live badge.
         if (change.addedNodes.length === 1 && !removed.length && ownBadges.has(change.addedNodes[0])) return;
+        // IMDb may replace the text or its container without touching the link.
+        var row = hasTrendingRows && change.type === 'childList' && target.closest(TRENDING_ROW);
         if (removed.length === 1 && !change.addedNodes.length && ownBadges.has(removed[0])) {
+          if (removed[0].parentNode === target) return;
           var record = painted.get(target);
-          if (!record || !record.badges || !record.badges.includes(removed[0]) || removed[0].parentNode === target) return;
+          if (!row && (!record || !record.badges || !record.badges.includes(removed[0]))) return;
         }
+        if (row) pending.add(row);
         needsFlush = true;
         // Text and badge nodes cannot contain detached marked links.
         for (var i = 0; !checkDetached && i < removed.length; i++) {
